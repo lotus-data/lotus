@@ -139,9 +139,22 @@ jobs:
             docker exec $(docker ps -q) ollama run llama3.2:3b
           fi
 
+      # Pull requests from forks cannot read repository secrets, so
+      # OPENAI_API_KEY is empty for them. Surface that in the job log so a
+      # suite that skips its OpenAI-backed tests is not mistaken for one that
+      # ran them.
+      - name: Warn if OpenAI credentials are unavailable
+        if: ${{ matrix.requires-openai }}
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::warning::OPENAI_API_KEY is unavailable (pull requests from forks cannot read secrets), so the OpenAI-backed tests in this suite are skipped."
+          fi
+
       - name: Run tests
         env:
           ENABLE_OLLAMA_TESTS: ${{ matrix.requires-ollama }}
-          ENABLE_OPENAI_TESTS: ${{ matrix.requires-openai }}
+          # Only enable the OpenAI-backed tests when a key is actually present.
+          # Without this they run unauthenticated and fail on every fork PR.
+          ENABLE_OPENAI_TESTS: ${{ matrix.requires-openai && secrets.OPENAI_API_KEY != '' }}
           ENABLE_LOCAL_TESTS: ${{ matrix.test-suite == 'rm' }}
         run: pytest ${{ matrix.file }}
