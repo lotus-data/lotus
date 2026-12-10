@@ -28,7 +28,7 @@ a sandboxed REPL and keeps only the ones that misbehave.
     from lotus.models import LM
     from lotus.tools import PythonREPLTool
 
-    lotus.settings.configure(lm=LM(model="gpt-5", reasoning_effort="low"))
+    lotus.settings.configure(lm=LM(model="gpt-6.2-sol", reasoning_effort="low"))
 
     snippets = [
         "def average(nums): return sum(nums) / (len(nums) - 1)",   # bug: off-by-one denominator
@@ -109,7 +109,7 @@ How it works
   keep/drop. If a verdict can't be parsed, the unit is **kept** (LOTUS never silently drops
   data) and a warning is logged.
 - **Reliability.** Keep/drop on ambiguous criteria benefits from a stronger model; a
-  reasoning model such as ``gpt-5`` gives the most consistent verdicts.
+  reasoning model such as ``gpt-6.2-sol`` gives the most consistent verdicts.
 
 .. note::
 

@@ -17,7 +17,7 @@ category. Because the reducer has the REPL, the arithmetic is computed, not esti
     from lotus.models import LM
     from lotus.tools import PythonREPLTool
 
-    lotus.settings.configure(lm=LM(model="gpt-5", reasoning_effort="low"))
+    lotus.settings.configure(lm=LM(model="gpt-6.2-sol", reasoning_effort="low"))
 
     reports = [
         "Q1 travel: flights 420.50, hotel 610.00, meals 133.25.",

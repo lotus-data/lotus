@@ -66,7 +66,7 @@ from lotus.models import LM
 from lotus.tools import PythonREPLTool
 
 # Configure the LM — export your API key first (e.g. export OPENAI_API_KEY=sk-...)
-lotus.settings.configure(lm=LM(model="gpt-5", reasoning_effort="low"))
+lotus.settings.configure(lm=LM(model="gpt-6.2-sol", reasoning_effort="low"))
 
 # A corpus can be inline documents, a DataFrame, files, or one large text.
 # Here: a few small functions, some of them subtly buggy.

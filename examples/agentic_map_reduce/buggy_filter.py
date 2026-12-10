@@ -22,7 +22,7 @@ SNIPPETS = [
 
 
 def main() -> None:
-    lotus.settings.configure(lm=LM(model="gpt-5", reasoning_effort="low"))
+    lotus.settings.configure(lm=LM(model="gpt-6.2-sol", reasoning_effort="low"))
     corpus = lotus.Corpus.from_documents(
         SNIPPETS, ids=["average", "reverse", "percent", "area"]
     )
