@@ -354,6 +354,56 @@ def test_moose_picks_exit_layers_and_the_plan_executes(served):
     assert correct / len(result) >= 0.6 and correct / len(reference) >= 0.6
 
 
+def test_early_exit_decides_join_pairs_and_moose_tunes_the_join(served, monkeypatch):
+    import lotus.ast.optimizer.moose.profile as profile
+    import lotus.early_exit.filter as early_exit_filter
+    import lotus.sem_ops.sem_join as sem_join
+    from lotus.ast import LazyFrame
+    from lotus.ast.optimizer import MooseOptimizer
+
+    # A join has Lotus's default prompt. A random model only varies its answer with the end of
+    # the prompt, so the "Answer:" prefix is left out, and the answers are two of its own tokens
+    # that it picks about equally often.
+    monkeypatch.setattr(sem_join, "JOIN_ANSWER_TOKENS", ("1", "0"))
+    for module in (early_exit_filter, profile):
+        monkeypatch.setattr(module, "with_answer_prefix", lambda messages, system_prompt: list(messages))
+
+    words = ["alpha", "beta", "gamma", "delta", "kappa", "omega", "sigma"]
+    left = pd.DataFrame({"text": [f"{words[i % 7]} {i}" for i in range(20)]})
+    right = pd.DataFrame({"name": [f"{i} " + words[(i * 3) % 7] * (i % 4) for i in range(15)]})
+    never = {"early_exit_layer": None, "early_exit_head": None}
+    never.update(filter_pos_cascade_threshold=math.inf, filter_neg_cascade_threshold=-math.inf)
+
+    def agreement(result, reference):
+        pairs, expected = (set(zip(df["text"], df["name"])) for df in (result, reference))
+        return len(pairs & expected) / max(len(pairs), 1), len(pairs & expected) / max(len(expected), 1)
+
+    # Eager: the exit layer, its head and the thresholds are learned on a sample of the pairs.
+    args = CascadeArgs(
+        proxy_model=ProxyModel.EARLY_EXIT,
+        recall_target=0.7,
+        precision_target=0.7,
+        sampling_percentage=0.5,
+        cascade_IS_random_seed=0,
+    )
+    out, stats = left.sem_join(right, "{text} is about {name}", cascade_args=args, return_stats=True)
+    learned = stats["cascade_args"]
+    reference = left.sem_join(right, "{text} is about {name}", cascade_args=learned.model_copy(update=never))
+    assert 0 < len(reference) < 300 and min(agreement(out, reference)) > 0.7
+
+    # Lazy: the optimizer picks the exit layer for the join.
+    lf = LazyFrame().sem_join(right, "{text} is about {name}")
+    optimizer = MooseOptimizer(precision_target=0.6, recall_target=0.6, cost_metric={"lm": 1.0})
+    tuned = lf.optimize([optimizer], train_data=left)
+    join = tuned._nodes[-1]
+    assert join.cascade_args.early_exit_layer in (2, 3) and Path(join.cascade_args.early_exit_head).exists()
+    assert optimizer.report.expected_cost < optimizer.report.oracle_cost
+
+    reference = tuned.copy()
+    reference._nodes[-1] = join.model_copy(update={"cascade_args": join.cascade_args.model_copy(update=never)})
+    assert min(agreement(tuned.execute(left), reference.execute(left))) >= 0.6
+
+
 def test_early_exit_needs_the_served_model():
     lotus.settings.configure(lm=LM(model="gpt-4o-mini"), helper_lm=None)
     df = pd.DataFrame({"text": ["a", "b"]})

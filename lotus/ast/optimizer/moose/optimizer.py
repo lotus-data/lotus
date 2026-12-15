@@ -63,8 +63,11 @@ class _Plan:
     #: Branch plans of each union, by the position of its table.
     children: dict[int, list["_Plan"]] = field(default_factory=dict)
     menus: list[list[OperatingPoint]] = field(default_factory=list)
-    #: For a join, the cost of its proxy per row of either input.
-    side_costs: list[float] = field(default_factory=list)
+    #: For a join, the cost per row of either input of comparing embeddings.
+    embedding_costs: list[float] = field(default_factory=list)
+
+    def side_cost(self, position: int, point: OperatingPoint) -> float:
+        return self.embedding_costs[position] if point.proxy_impl_id == EMBEDDING else 0.0
 
     def steps(self, after: list[set[int]]) -> list[Step]:
         ops, results = self.block.ops, self.block.results
@@ -446,17 +449,17 @@ class MooseOptimizer(BaseOptimizer):
     def _set_menus(self, plan: _Plan, confidence: float) -> None:
         """The points each operator can run at: as written on the oracle, or a certified cascade."""
         block = plan.block
-        plan.menus, plan.side_costs = [], [0.0] * len(block.ops)
+        plan.menus, plan.embedding_costs = [], [0.0] * len(block.ops)
         for position, stage in enumerate(block.ops):
             result = block.results[position]
             points = [self._as_written(result)]
             proxies = plan.candidates.get(position, [])
             labels = np.asarray(result.labels, dtype=bool)
             for proxy in proxies:
-                # A join's proxy is paid per row of its inputs, which the search adds itself.
-                own_cost = 0.0 if stage.kind == Kind.JOIN else proxy.cost
-                if stage.kind == Kind.JOIN:
-                    plan.side_costs[position] = proxy.cost
+                # Embeddings are paid per row of a join's inputs, which the search adds itself.
+                own_cost = 0.0 if proxy.name == EMBEDDING else proxy.cost
+                if proxy.name == EMBEDDING:
+                    plan.embedding_costs[position] = proxy.cost
                 escalation = result.cost if proxy.escalation_cost is None else proxy.escalation_cost
                 certify_on = slice(None) if proxy.rows is None else proxy.rows
                 scores = np.asarray(proxy.scores, dtype=float)[certify_on]
@@ -547,7 +550,7 @@ class MooseOptimizer(BaseOptimizer):
                 found = solve_groups(
                     plan.groups(reorder),
                     plan.menus,
-                    plan.side_costs,
+                    plan.side_cost,
                     (precision, recall),
                     self.budget_buckets,
                     self.max_states,
@@ -580,7 +583,7 @@ class MooseOptimizer(BaseOptimizer):
     def _written_cost(self, plan: _Plan) -> float:
         """Cost of a block's operators in the order written, each as written on the oracle."""
         points = [self._as_written(result) for result in plan.block.results]
-        return plan.groups().cost(range(len(points)), points, plan.side_costs)
+        return plan.groups().cost(range(len(points)), points, plan.side_cost)
 
     # ------------------------------------------------------------------
     # The chosen plan
@@ -658,9 +661,15 @@ class MooseOptimizer(BaseOptimizer):
             args = self._cascade_args(node, point, failure_probability, proxies)
             return node.model_copy(update={"cascade_args": args})
         if isinstance(node, SemJoinNode):
-            args = None
-            if not point.pure_oracle:
-                args = CascadeArgs(
+            if point.proxy_impl_id != EMBEDDING or point.pure_oracle:
+                # On an early-exit model every pair is decided by its exit head or its last layer.
+                return node.model_copy(
+                    update={"cascade_args": self._early_exit_args(point, failure_probability, proxies)}
+                )
+            # The pairs the embeddings leave open go to the oracle: on an early-exit model, its last layer.
+            full_model = self._early_exit_args(fixed_stage_operating_point(0.0, None), failure_probability, proxies)
+            args = (full_model or CascadeArgs()).model_copy(
+                update=dict(
                     recall_target=point.rho,
                     precision_target=point.pi,
                     failure_probability=failure_probability,
@@ -669,30 +678,40 @@ class MooseOptimizer(BaseOptimizer):
                     join_cascade_pos_threshold=point.pos_threshold,
                     join_cascade_neg_threshold=point.neg_threshold,
                 )
+            )
             return node.model_copy(update={"cascade_args": args})
         return node
 
     @staticmethod
-    def _cascade_args(
-        node: SemFilterNode, point: OperatingPoint, failure_probability: float, proxies: list[ProxyProfile]
+    def _early_exit_args(
+        point: OperatingPoint, failure_probability: float, proxies: list[ProxyProfile]
     ) -> CascadeArgs | None:
+        """Cascade args for an operator profiled on an early-exit model, ``None`` for any other.
+
+        The labels came from the model's choice between the answer tokens, so every row is
+        decided that way: one that exits by the head, any other by the full model.
+        """
         exits = {proxy.layer: proxy.head_path for proxy in proxies if proxy.name == EARLY_EXIT}
-        if exits:
-            # The labels came from the model's choice between the answer tokens, so every row is
-            # decided that way: one that exits by the head, any other by the full model.
-            layer = None if point.pure_oracle else point.layer_candidate
-            return CascadeArgs(
-                recall_target=point.rho,
-                precision_target=point.pi,
-                failure_probability=failure_probability,
-                proxy_model=ProxyModel.EARLY_EXIT,
-                early_exit_layer=layer,
-                early_exit_head=exits.get(layer),
-                filter_pos_cascade_threshold=point.pos_threshold,
-                filter_neg_cascade_threshold=point.neg_threshold,
-            )
-        if point.pure_oracle:
+        if not exits:
             return None
+        layer = None if point.pure_oracle else point.layer_candidate
+        return CascadeArgs(
+            recall_target=point.rho,
+            precision_target=point.pi,
+            failure_probability=failure_probability,
+            proxy_model=ProxyModel.EARLY_EXIT,
+            early_exit_layer=layer,
+            early_exit_head=exits.get(layer),
+            filter_pos_cascade_threshold=point.pos_threshold,
+            filter_neg_cascade_threshold=point.neg_threshold,
+        )
+
+    def _cascade_args(
+        self, node: SemFilterNode, point: OperatingPoint, failure_probability: float, proxies: list[ProxyProfile]
+    ) -> CascadeArgs | None:
+        early_exit = self._early_exit_args(point, failure_probability, proxies)
+        if early_exit is not None or point.pure_oracle:
+            return early_exit
         helper_instruction = node.cascade_args.helper_filter_instruction if node.cascade_args is not None else None
         return CascadeArgs(
             recall_target=point.rho,

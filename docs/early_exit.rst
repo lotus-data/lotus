@@ -102,8 +102,25 @@ learning:
 
 With LazyFrames, ``CascadeOptimizer`` learns once on ``train_data`` and stores
 the result on the node, as it does for other cascades. ``MooseOptimizer`` goes
-further: it picks the exit layer and thresholds of every filter jointly, for
-one target on the whole pipeline (see :doc:`moose_optimizer`).
+further: it picks the exit layer and thresholds of every filter and join
+jointly, for one target on the whole pipeline (see :doc:`moose_optimizer`).
+
+Joins
+-----
+
+``sem_join`` takes the same ``CascadeArgs``. Every pair of rows is one prompt,
+and what is learned is learned on a sample of the pairs:
+
+.. code-block:: python
+
+    cascade_args = CascadeArgs(proxy_model=ProxyModel.EARLY_EXIT, recall_target=0.9, precision_target=0.9)
+    matches, stats = papers.sem_join(
+        reviewers, "The {abstract} is in the area of {expertise}", cascade_args=cascade_args, return_stats=True
+    )
+
+With a ``join_cascade_strategy`` and its two thresholds set as well, the
+embeddings decide the pairs they are sure of first, and only the rest go
+through the early-exit cascade.
 
 Configuring the Proxy
 ---------------------

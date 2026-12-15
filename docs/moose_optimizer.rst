@@ -255,8 +255,8 @@ Early Exit
 ----------
 
 With an ``EarlyExitLM`` as ``lm`` and an ``EarlyExitProxy`` as ``helper_lm``
-(see :doc:`early_exit`), the proxy of each filter is an early exit from the
-main model:
+(see :doc:`early_exit`), the proxy of each filter and join is an early exit
+from the main model:
 
 .. code-block:: python
 
@@ -268,17 +268,22 @@ main model:
     optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9)
     optimized = pipeline.optimize([optimizer], train_data=sample_df)
 
-- Profiling runs one full forward per sample row and filter. It gives the
-  model's answer and trains one exit head per candidate layer.
-- Every candidate layer is a separate proxy in the search, so each filter gets
-  its own exit layer and thresholds.
+- Profiling runs one full forward per sample row and filter, and per sampled
+  pair and join. It gives the model's answer and trains one exit head per
+  candidate layer.
+- Every candidate layer is a separate proxy in the search, so each filter and
+  join gets its own exit layer and thresholds.
+- With ``rm`` and ``vs`` set, a join can use either proxy: an exit layer on
+  every pair, or the embeddings, with the full model on the pairs they leave
+  open. Embeddings cost per row and an exit per pair; the search takes the
+  cheaper of the two for the join's place in the plan.
 - With ``cost_metric="seconds"`` a point costs the time to reach its layer,
   plus the time to finish the model for the share of rows that continue. With a
   declared cost ``c`` per call, a row that stops after ``L`` of ``N`` layers
   costs ``c * L / N`` and a row that continues costs ``c``.
-- The reference answer of a filter is the model's choice between its two
-  answer tokens; every row is decided that way, including the rows of a filter
-  that the plan leaves on the full model.
+- The reference answer of a filter or join is the model's choice between its
+  two answer tokens; every row or pair is decided that way, including those of
+  an operator that the plan leaves on the full model.
 
 The Report
 ----------

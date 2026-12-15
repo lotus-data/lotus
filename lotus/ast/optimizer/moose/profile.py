@@ -21,6 +21,7 @@ import pandas as pd
 
 import lotus
 import lotus.nl_expression
+import lotus.sem_ops.sem_join
 from lotus.ast.nodes import (
     BaseNode,
     LoadSemIndexNode,
@@ -213,13 +214,7 @@ def _helper_instruction(node: SemFilterNode) -> str:
 def _profile_early_exit(
     node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric, proxy: EarlyExitProxy
 ) -> StageProfile:
-    """Labels from one full forward over the sample, and one candidate proxy per exit layer.
-
-    The oracle's answer is the model's choice between the two answer tokens, which is also how a
-    row that does not exit is decided.
-    """
-    if metric == "dollars":
-        raise ValueError("cost_metric='dollars' cannot price an early exit; use 'seconds' or a declared cost.")
+    """A filter on an early-exit model."""
     inputs = _filter_inputs(node, frame, node.user_instruction, node.examples)
     prompts = [
         task_instructions.filter_formatter(
@@ -233,7 +228,25 @@ def _profile_early_exit(
         )
         for doc in inputs["docs"]
     ]
-    calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, node.system_prompt), node.output_tokens)
+    return _early_exit_result(node, prompts, node.system_prompt, node.output_tokens, metric, proxy)
+
+
+def _early_exit_result(
+    node: BaseNode,
+    prompts: list[Any],
+    system_prompt: str | None,
+    output_tokens: tuple[str, str],
+    metric: costs.CostMetric,
+    proxy: EarlyExitProxy,
+) -> StageProfile:
+    """Labels from one full forward over the prompts, and one candidate proxy per exit layer.
+
+    The oracle's answer is the model's choice between the two answer tokens, which is also how a
+    row that does not exit is decided.
+    """
+    if metric == "dollars":
+        raise ValueError("cost_metric='dollars' cannot price an early exit; use 'seconds' or a declared cost.")
+    calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, system_prompt), output_tokens)
     declared = costs.declared(metric, node, "lm") if costs.is_declared(metric) else None
     result = StageProfile(
         cost=calibration.oracle_seconds if declared is None else declared,
@@ -362,27 +375,47 @@ def _profile_sem_join(
         task_instructions.merge_multimodal_info([left_docs[i]], [right_docs[j]])[0]
         for i, j in zip(left_rows, right_rows)
     ]
-    output, oracle_cost = costs.measure(
-        metric,
-        node,
-        "lm",
-        oracle,
-        count,
-        lambda: sem_filter(
-            docs,
+    examples = _examples(node, real_column(left_on), real_column(right_on))
+    helper = lotus.settings.helper_lm
+    if isinstance(helper, EarlyExitProxy) and node.strategy not in (ReasoningStrategy.COT, ReasoningStrategy.ZS_COT):
+        # On an early-exit model the exit layers are proxies too, each paid per pair.
+        answers = lotus.sem_ops.sem_join.JOIN_ANSWER_TOKENS
+        prompts = [
+            task_instructions.filter_formatter(
+                oracle,
+                doc,
+                node.join_instruction,
+                examples.get("examples_multimodal_data"),
+                examples.get("examples_answers"),
+                output_tokens=answers,
+            )
+            for doc in docs
+        ]
+        result = _early_exit_result(node, prompts, None, answers, metric, helper)
+    else:
+        output, oracle_cost = costs.measure(
+            metric,
+            node,
+            "lm",
             oracle,
-            node.join_instruction,
-            default=node.default,
-            strategy=node.strategy,
-            progress_bar_desc="Profiling join",
-            **_examples(node, real_column(left_on), real_column(right_on)),
-        ),
-    )
-    labels = [bool(x) for x in output.outputs]
-    result = StageProfile(cost=oracle_cost, keep=float(np.mean(labels)), labels=labels)
+            count,
+            lambda: sem_filter(
+                docs,
+                oracle,
+                node.join_instruction,
+                default=node.default,
+                strategy=node.strategy,
+                progress_bar_desc="Profiling join",
+                **examples,
+            ),
+        )
+        result = StageProfile(cost=oracle_cost, labels=[bool(x) for x in output.outputs])
+    assert result.labels is not None
+    labels = result.labels
+    result.keep = float(np.mean(labels))
 
     if lotus.settings.rm is None or lotus.settings.vs is None:
-        result.note = "no retrieval model and vector store are configured"
+        result.note = result.note or "no retrieval model and vector store are configured"
     else:
         scores, side_cost = costs.measure(
             metric, node, "rm", None, len(left) + len(right), lambda: _pair_scores(left_values, right_values)

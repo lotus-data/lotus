@@ -200,16 +200,19 @@ def test_two_table_search_agrees_with_brute_force():
         [exact_point(1.0, 0.2), cascade_point(0.96, 0.2)],
         [exact_point(1.0, 0.05), cascade_point(0.97, 0.1)],
     ]
-    side_costs = [0.0, 0.0, 0.01]
     target = (0.9, 0.9)
+
+    def side_cost(operator, point):
+        """The join's cascade embeds every row of both inputs."""
+        return 0.01 if operator == 2 and not point.pure_oracle else 0.0
 
     brute = math.inf
     for order in itertools.permutations(range(3)):
         for points in itertools.product(*menus):
             if math.prod(p.pi for p in points) >= target[0]:
-                brute = min(brute, groups.cost(order, points, side_costs))
+                brute = min(brute, groups.cost(order, points, side_cost))
 
-    cost, order, points = solve_groups(groups, menus, side_costs, target)
+    cost, order, points = solve_groups(groups, menus, side_cost, target)
     assert cost == pytest.approx(brute)
     # Both filters run on their own table before the join, which keeps its cascade.
     assert order[-1] == 2

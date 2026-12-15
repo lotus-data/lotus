@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Callable, Sequence
 
 import numpy as np
 
@@ -23,6 +23,10 @@ from .solver import _axis_mode, _bucket_array, _products_meet
 from .types import OperatingPoint
 
 _MIN_BUCKETS = 8
+
+#: For operator ``i`` at a point, the cost per row of both inputs of a join's proxy that
+#: embeds them. Zero for every other point.
+SideCost = Callable[[int, OperatingPoint], float]
 
 
 @dataclass(frozen=True)
@@ -87,12 +91,12 @@ class Groups:
         left, right = rows[min(step.left)], rows[min(step.right)]
         return left * right, left + right
 
-    def cost(self, order: Sequence[int], points: Sequence[OperatingPoint], side_costs: Sequence[float]) -> float:
+    def cost(self, order: Sequence[int], points: Sequence[OperatingPoint], side_cost: SideCost) -> float:
         """Cost of running the operators in ``order``, operator ``i`` at ``points[i]``."""
         total, applied = 0.0, 0
         for i in order:
             units, side = self.units(applied, i)
-            total += points[i].r * units + (0.0 if points[i].pure_oracle else side_costs[i] * side)
+            total += points[i].r * units + side_cost(i, points[i]) * side
             applied |= 1 << i
         return total
 
@@ -111,7 +115,7 @@ class Groups:
 def solve_groups(
     groups: Groups,
     menus: Sequence[Sequence[OperatingPoint]],
-    side_costs: Sequence[float],
+    side_cost: SideCost,
     target: tuple[float, float],
     k_buckets: int = 96,
     max_states: int = 2_000_000,
@@ -136,15 +140,15 @@ def solve_groups(
     caps = [k_buckets if mode == "budget" else 0 for mode in modes]
     shape = (caps[0] + 1, caps[1] + 1)
 
-    # Per operator: the points within budget, cheapest per bucket among those with and without
-    # the proxy's fixed cost.
+    # Per operator: the points within budget, cheapest per bucket among those with the same
+    # cost per row of a join's inputs.
     usable: list[list[tuple[int, int, int]]] = []
-    for points in menus:
+    for i, points in enumerate(menus):
         uses_pi = _bucket_array(np.array([p.b_pi for p in points]), modes[0], budgets[0], k_buckets)
         uses_rho = _bucket_array(np.array([p.b_rho for p in points]), modes[1], budgets[1], k_buckets)
-        best: dict[tuple[int, int, bool], int] = {}
+        best: dict[tuple[int, int, float], int] = {}
         for j, point in enumerate(points):
-            key = (int(uses_pi[j]), int(uses_rho[j]), point.pure_oracle)
+            key = (int(uses_pi[j]), int(uses_rho[j]), side_cost(i, point))
             if key[0] <= caps[0] and key[1] <= caps[1] and (key not in best or point.r < points[best[key]].r):
                 best[key] = j
         if not best:
@@ -167,7 +171,7 @@ def solve_groups(
             units, side = groups.units(applied, i)
             for use_pi, use_rho, j in usable[i]:
                 point = menus[i][j]
-                cost = point.r * units + (0.0 if point.pure_oracle else side_costs[i] * side)
+                cost = point.r * units + side_cost(i, point) * side
                 candidate = cost + tail[: shape[0] - use_pi, : shape[1] - use_rho]
                 view = current[use_pi:, use_rho:]
                 better = candidate < view
