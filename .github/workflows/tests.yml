@@ -81,6 +81,10 @@ jobs:
             file: .github/tests/cache_tests.py
             timeout: 10
             requires-ollama: true
+          - test-suite: moose
+            file: tests/test_moose_solver.py tests/test_moose_optimizer.py tests/test_early_exit.py
+            timeout: 10
+            extra-deps: flask
 
     timeout-minutes: ${{ matrix.timeout }}
 

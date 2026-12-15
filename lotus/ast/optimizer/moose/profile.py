@@ -18,6 +18,9 @@ import pandas as pd
 import lotus
 import lotus.nl_expression
 from lotus.ast.nodes import BaseNode, LoadSemIndexNode, PandasFilterNode, PandasOpNode, SemFilterNode, SemIndexNode
+from lotus.early_exit.calibrate import calibrate_early_exit, with_answer_prefix
+from lotus.early_exit.filter import check_early_exit_settings
+from lotus.models.early_exit_lm import EarlyExitProxy
 from lotus.sem_ops.sem_filter import sem_filter
 from lotus.templates import task_instructions
 from lotus.types import ReasoningStrategy
@@ -26,6 +29,7 @@ from . import cost as costs
 from .plan import Kind, Stage
 
 HELPER_LM = "helper_lm"
+EARLY_EXIT = "early_exit"
 
 
 @dataclass
@@ -37,7 +41,11 @@ class ProxyProfile:
     cost: float
     #: Cost of the oracle on a row the proxy passed on. ``None``: the oracle's usual cost.
     escalation_cost: float | None = None
+    #: An early exit: the layer and the file of its trained head.
     layer: int | None = None
+    head_path: str | None = None
+    #: The sample rows the proxy may be certified on. ``None``: all of them.
+    rows: list[int] | None = None
 
 
 @dataclass
@@ -99,10 +107,10 @@ def _single_token(model: Any, tokens: tuple[str, str]) -> bool:
     return all(len(model.encode_text(token)) == 1 for token in tokens)
 
 
-def _run_filter(
-    node: SemFilterNode, frame: pd.DataFrame, model: Any, instruction: str, examples: pd.DataFrame | None, proxy: bool
-) -> Any:
-    """One model's pass of a filter over the sample, with the arguments ``DataFrame.sem_filter`` builds."""
+def _filter_inputs(
+    node: SemFilterNode, frame: pd.DataFrame, instruction: str, examples: pd.DataFrame | None
+) -> dict[str, Any]:
+    """A filter's rows, instruction and few-shot examples, as ``DataFrame.sem_filter`` prepares them."""
     cols = lotus.nl_expression.parse_cols(instruction)
     for col in cols:
         if col not in frame.columns:
@@ -113,14 +121,23 @@ def _run_filter(
         answers = examples["Answer"].tolist()
         if node.strategy == ReasoningStrategy.COT and "Reasoning" in examples.columns:
             reasoning = examples["Reasoning"].tolist()
+    return {
+        "docs": task_instructions.df2multimodal_info(frame, cols),
+        "user_instruction": lotus.nl_expression.nle2str(instruction, cols),
+        "examples_multimodal_data": examples_data,
+        "examples_answers": answers,
+        "cot_reasoning": reasoning,
+    }
+
+
+def _run_filter(
+    node: SemFilterNode, frame: pd.DataFrame, model: Any, instruction: str, examples: pd.DataFrame | None, proxy: bool
+) -> Any:
+    """One model's pass of a filter over the sample."""
     return sem_filter(
-        task_instructions.df2multimodal_info(frame, cols),
-        model,
-        lotus.nl_expression.nle2str(instruction, cols),
+        model=model,
+        **_filter_inputs(node, frame, instruction, examples),
         default=node.default,
-        examples_multimodal_data=examples_data,
-        examples_answers=answers,
-        cot_reasoning=reasoning,
         strategy=node.strategy,
         logprobs=proxy,
         safe_mode=False,
@@ -136,9 +153,65 @@ def _helper_instruction(node: SemFilterNode) -> str:
     return helper or node.user_instruction
 
 
+def _profile_early_exit(
+    node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric, proxy: EarlyExitProxy
+) -> StageProfile:
+    """Labels from one full forward over the sample, and one candidate proxy per exit layer.
+
+    The oracle's answer is the model's choice between the two answer tokens, which is also how a
+    row that does not exit is decided.
+    """
+    if metric == "dollars":
+        raise ValueError("cost_metric='dollars' cannot price an early exit; use 'seconds' or a declared cost.")
+    inputs = _filter_inputs(node, frame, node.user_instruction, node.examples)
+    prompts = [
+        task_instructions.filter_formatter(
+            proxy.lm,
+            doc,
+            inputs["user_instruction"],
+            inputs["examples_multimodal_data"],
+            inputs["examples_answers"],
+            system_prompt=node.system_prompt,
+            output_tokens=node.output_tokens,
+        )
+        for doc in inputs["docs"]
+    ]
+    calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, node.system_prompt), node.output_tokens)
+    declared = costs.declared(metric, node, "lm") if costs.is_declared(metric) else None
+    result = StageProfile(
+        cost=calibration.oracle_seconds if declared is None else declared,
+        keep=float(np.mean(calibration.labels)),
+        labels=calibration.labels,
+    )
+    depth = calibration.num_layers
+    for exit_layer in calibration.layers:
+        cost, escalation = exit_layer.seconds, exit_layer.continuation_seconds
+        if declared is not None:
+            # A row that stops after L of N layers costs L / N of a call; one that continues, a whole call.
+            cost, escalation = declared * exit_layer.layer / depth, declared * (depth - exit_layer.layer) / depth
+        held_out = [i for i, usable in enumerate(exit_layer.held_out) if usable]
+        result.proxies.append(
+            ProxyProfile(
+                EARLY_EXIT,
+                exit_layer.scores,
+                cost,
+                escalation,
+                layer=exit_layer.layer,
+                head_path=exit_layer.head_path,
+                rows=None if len(held_out) == len(exit_layer.scores) else held_out,
+            )
+        )
+    if not result.proxies:
+        result.note = "no exit layer's head could rank the rows"
+    return result
+
+
 def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric) -> StageProfile:
     rows = len(frame)
     oracle = lotus.settings.lm
+    chain_of_thought = node.strategy in (ReasoningStrategy.COT, ReasoningStrategy.ZS_COT)
+    if isinstance(lotus.settings.helper_lm, EarlyExitProxy) and not chain_of_thought:
+        return _profile_early_exit(node, frame, metric, lotus.settings.helper_lm)
     output, oracle_cost = costs.measure(
         metric,
         node,
@@ -151,10 +224,10 @@ def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.Cost
     result = StageProfile(cost=oracle_cost, keep=float(np.mean(labels)) if labels else 1.0, labels=labels)
 
     helper = lotus.settings.helper_lm
-    if not isinstance(helper, lotus.models.LM):
+    if chain_of_thought:
+        result.note = "a proxy cannot answer with chain-of-thought"
+    elif not isinstance(helper, lotus.models.LM):
         result.note = "no helper_lm is configured"
-    elif node.strategy in (ReasoningStrategy.COT, ReasoningStrategy.ZS_COT):
-        result.note = "a helper LM cannot answer with chain-of-thought"
     elif not (_single_token(oracle, node.output_tokens) and _single_token(helper, node.output_tokens)):
         result.note = "the output tokens are not single tokens for both models"
     else:
@@ -182,6 +255,8 @@ def profile_pipeline(
     rows = len(sample)
     if rows == 0:
         raise ValueError("train_data has no rows to profile on")
+    if isinstance(lotus.settings.helper_lm, EarlyExitProxy):
+        check_early_exit_settings()
 
     frame = sample
     profiles = [StageProfile() for _ in stages]

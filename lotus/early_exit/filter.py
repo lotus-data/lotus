@@ -54,8 +54,9 @@ def early_exit_filter(
 ) -> tuple[list[bool], dict[str, Any]]:
     """Decide every row with an early-exit cascade.
 
-    Whatever ``cascade_args`` does not hold is learned on a uniform sample of the rows: the exit
-    layer and its head, then the two thresholds. Sample rows keep the full model's answer.
+    Without thresholds in ``cascade_args``, they are learned on a uniform sample of the rows,
+    after the exit layer and its head if those are missing too. Sample rows keep the full
+    model's answer. With thresholds but no layer, the full model decides every row.
 
     Returns the decisions and the stats, whose ``cascade_args`` holds everything learned.
     """
@@ -70,7 +71,7 @@ def early_exit_filter(
 
     decisions: list[bool | None] = [None] * total
     exited = 0
-    if layer is None or pos is None or neg is None:
+    if pos is None or neg is None:
         rng = np.random.default_rng(cascade_args.cascade_IS_random_seed)
         size = min(total, max(1, math.ceil(cascade_args.sampling_percentage * total)))
         sample = sorted(rng.choice(total, size=size, replace=False).tolist())
@@ -117,8 +118,9 @@ def early_exit_filter(
     learned = cascade_args.model_copy(deep=True)
     learned.proxy_model = ProxyModel.EARLY_EXIT
     learned.early_exit_layer, learned.early_exit_head = layer, head_path
-    if layer is not None:
-        learned.filter_pos_cascade_threshold, learned.filter_neg_cascade_threshold = pos, neg
+    # Without a layer nothing can exit: the thresholds are recorded as never firing.
+    learned.filter_pos_cascade_threshold = pos if layer is not None else math.inf
+    learned.filter_neg_cascade_threshold = neg if layer is not None else -math.inf
     stats = {
         "cascade_args": learned,
         "early_exit_layer": layer,

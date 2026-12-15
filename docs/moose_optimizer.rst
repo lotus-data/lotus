@@ -5,7 +5,8 @@ Multi-Operator Optimization with MOOSE
 It profiles every operator on a sample, then chooses
 
 - the order of the operators,
-- for each ``sem_filter``, whether to use a cascade with the helper LM, and
+- for each ``sem_filter``, whether to use a cascade and with which proxy (the
+  helper LM, or an early exit from the main LM and at which layer), and
 - the two cascade thresholds of each such filter,
 
 so that the pipeline is as cheap as possible while its result keeps a
@@ -152,6 +153,35 @@ default: if the input of a top-K misses some rows, the missing rows may be
 exactly the top K. ``assume_whole_table_preserves_accuracy=True`` tunes them
 anyway. Filters that run before an operator the optimizer knows nothing about
 always stay on the main LM.
+
+Early Exit
+----------
+
+With an ``EarlyExitLM`` as ``lm`` and an ``EarlyExitProxy`` as ``helper_lm``
+(see :doc:`early_exit`), the proxy of each filter is an early exit from the
+main model:
+
+.. code-block:: python
+
+    from lotus.models import EarlyExitLM, EarlyExitProxy
+
+    lm = EarlyExitLM(model="Qwen/Qwen3-8B", api_base="http://127.0.0.1:8000")
+    lotus.settings.configure(lm=lm, helper_lm=EarlyExitProxy(lm))
+
+    optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9)
+    optimized = pipeline.optimize([optimizer], train_data=sample_df)
+
+- Profiling runs one full forward per sample row and filter. It gives the
+  model's answer and trains one exit head per candidate layer.
+- Every candidate layer is a separate proxy in the search, so each filter gets
+  its own exit layer and thresholds.
+- With ``cost_metric="seconds"`` a point costs the time to reach its layer,
+  plus the time to finish the model for the share of rows that continue. With a
+  declared cost ``c`` per call, a row that stops after ``L`` of ``N`` layers
+  costs ``c * L / N`` and a row that continues costs ``c``.
+- The reference answer of a filter is the model's choice between its two
+  answer tokens; every row is decided that way, including the rows of a filter
+  that the plan leaves on the full model.
 
 The Report
 ----------

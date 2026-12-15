@@ -101,7 +101,9 @@ learning:
      - nothing
 
 With LazyFrames, ``CascadeOptimizer`` learns once on ``train_data`` and stores
-the result on the node, as it does for other cascades.
+the result on the node, as it does for other cascades. ``MooseOptimizer`` goes
+further: it picks the exit layer and thresholds of every filter jointly, for
+one target on the whole pipeline (see :doc:`moose_optimizer`).
 
 Configuring the Proxy
 ---------------------

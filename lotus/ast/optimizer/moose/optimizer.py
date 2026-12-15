@@ -17,7 +17,16 @@ from ..base import BaseOptimizer
 from . import accuracy
 from . import cost as costs
 from .plan import Kind, Stage, classify, dependencies
-from .profile import HELPER_LM, Profile, StageProfile, apply_columns, profile_pipeline, signature
+from .profile import (
+    EARLY_EXIT,
+    HELPER_LM,
+    Profile,
+    ProxyProfile,
+    StageProfile,
+    apply_columns,
+    profile_pipeline,
+    signature,
+)
 from .solver import (
     DiscreteProblem,
     LinearPricing,
@@ -34,7 +43,7 @@ from .types import Key, Menus, OperatingPoint
 if TYPE_CHECKING:
     from ...lazyframe import LazyFrame
 
-PROXIES = (HELPER_LM,)
+PROXIES = (HELPER_LM, EARLY_EXIT)
 _MIN_BUCKETS = 8
 
 
@@ -221,7 +230,7 @@ class MooseOptimizer(BaseOptimizer):
         last_barrier = max(barriers, default=-1)
 
         notes: dict[int, str] = {}
-        candidates: dict[int, list] = {}
+        candidates: dict[int, list[ProxyProfile]] = {}
         for stage in head:
             if stage.kind != Kind.FILTER:
                 continue
@@ -258,7 +267,8 @@ class MooseOptimizer(BaseOptimizer):
             point = allocation.plan[stage.index]
             node = stage.node
             if isinstance(node, SemFilterNode) and stage.kind == Kind.FILTER:
-                node = node.model_copy(update={"cascade_args": self._cascade_args(node, point, share)})
+                proxies = profile.stages[stage.index].proxies
+                node = node.model_copy(update={"cascade_args": self._cascade_args(node, point, share, proxies)})
             new_nodes.append(node)
             self.report.operators.append(self._operator_report(stage, point, notes.get(stage.index, "")))
 
@@ -309,7 +319,7 @@ class MooseOptimizer(BaseOptimizer):
         """The point of an operator run as written, a filter on the oracle."""
         return replace(fixed_stage_operating_point(result.cost, None), s=result.keep)
 
-    def _menus(self, head: list[Stage], profile: Profile, candidates: dict[int, list]) -> Menus:
+    def _menus(self, head: list[Stage], profile: Profile, candidates: dict[int, list[ProxyProfile]]) -> Menus:
         # A whole-table operator with a fixed output size keeps K of the rows reaching it. The
         # operators that change that number cannot cross it, so it follows from the written order.
         rows = float(profile.table_size)
@@ -331,8 +341,10 @@ class MooseOptimizer(BaseOptimizer):
                 proxies = candidates[stage.index]
                 for proxy in proxies:
                     escalation = result.cost if proxy.escalation_cost is None else proxy.escalation_cost
+                    certify_on = slice(None) if proxy.rows is None else proxy.rows
+                    scores = np.asarray(proxy.scores, dtype=float)[certify_on]
                     points += operating_point_menu(
-                        build_threshold_sweeps(np.asarray(proxy.scores, dtype=float), labels),
+                        build_threshold_sweeps(scores, labels[certify_on]),
                         proxy.cost,
                         result.cost,
                         precision_confidence=confidence,
@@ -372,7 +384,24 @@ class MooseOptimizer(BaseOptimizer):
         return current
 
     @staticmethod
-    def _cascade_args(node: SemFilterNode, point: OperatingPoint, failure_probability: float) -> CascadeArgs | None:
+    def _cascade_args(
+        node: SemFilterNode, point: OperatingPoint, failure_probability: float, proxies: list[ProxyProfile]
+    ) -> CascadeArgs | None:
+        exits = {proxy.layer: proxy.head_path for proxy in proxies if proxy.name == EARLY_EXIT}
+        if exits:
+            # The labels came from the model's choice between the answer tokens, so every row is
+            # decided that way: one that exits by the head, any other by the full model.
+            layer = None if point.pure_oracle else point.layer_candidate
+            return CascadeArgs(
+                recall_target=point.rho,
+                precision_target=point.pi,
+                failure_probability=failure_probability,
+                proxy_model=ProxyModel.EARLY_EXIT,
+                early_exit_layer=layer,
+                early_exit_head=exits.get(layer),
+                filter_pos_cascade_threshold=point.pos_threshold,
+                filter_neg_cascade_threshold=point.neg_threshold,
+            )
         if point.pure_oracle:
             return None
         helper_instruction = node.cascade_args.helper_filter_instruction if node.cascade_args is not None else None

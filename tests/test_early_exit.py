@@ -319,6 +319,38 @@ def test_sem_filter_learns_an_exit_head_and_reuses_it(served):
     assert len(answer.outputs) == 1 and [len(token.top_logprobs) for token in answer.logprobs[0]] == [10, 10, 10]
 
 
+def test_moose_picks_exit_layers_and_the_plan_executes(served):
+    from lotus.ast import LazyFrame
+    from lotus.ast.optimizer import MooseOptimizer
+
+    words = ["alpha", "beta", "gamma", "delta", "kappa", "omega", "sigma"]
+    df = pd.DataFrame({"text": [f"{words[i % 7]} {i} " + words[(i * 3) % 7] * (i % 4) for i in range(300)]})
+    prompt = {"output_tokens": ("A", "C"), "system_prompt": "Decide."}
+    lf = LazyFrame().sem_filter("{text} is nice", **prompt).sem_filter("{text} is new", **prompt)
+
+    # A declared cost: a row that stops after L of the 4 layers costs L / 4 of a call.
+    optimizer = MooseOptimizer(precision_target=0.6, recall_target=0.6, cost_metric={"lm": 1.0})
+    tuned = lf.optimize([optimizer], train_data=df)
+
+    cascades = [node.cascade_args for node in tuned._nodes[1:]]
+    assert all(args.proxy_model == ProxyModel.EARLY_EXIT for args in cascades)
+    assert any(args.early_exit_layer in (2, 3) and Path(args.early_exit_head).exists() for args in cascades)
+    assert optimizer.report.expected_cost < optimizer.report.oracle_cost
+
+    # The reference is the same plan with every row decided by the full model.
+    result = tuned.execute(df)
+    never = {"early_exit_layer": None, "early_exit_head": None}
+    never.update(filter_pos_cascade_threshold=math.inf, filter_neg_cascade_threshold=-math.inf)
+    reference = tuned.copy()
+    reference._nodes[1:] = [
+        node.model_copy(update={"cascade_args": node.cascade_args.model_copy(update=never)})
+        for node in tuned._nodes[1:]
+    ]
+    reference = reference.execute(df)
+    correct = len(result.index.intersection(reference.index))
+    assert correct / len(result) >= 0.6 and correct / len(reference) >= 0.6
+
+
 def test_early_exit_needs_the_served_model():
     lotus.settings.configure(lm=LM(model="gpt-4o-mini"), helper_lm=None)
     df = pd.DataFrame({"text": ["a", "b"]})
