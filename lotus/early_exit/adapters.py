@@ -35,19 +35,28 @@ class ModelAdapter(ABC):
 
     @abstractmethod
     def apply_chat_template(self, messages: list[dict[str, Any]]) -> str:
-        """Prompt text of one row's chat messages, ending where the model's answer starts."""
+        """Prompt text of one row's chat messages, ending where the model's answer starts.
 
-    def answer_token_ids(self, answer_tokens: Sequence[str]) -> tuple[int, int]:
-        """Ids of the (positive, negative) answer tokens; each must be exactly one token."""
+        A trailing assistant message is the start of the answer: its content follows the
+        generation prompt and the model continues from there.
+        """
+
+    def answer_token_ids(self, answer_tokens: Sequence[str]) -> tuple[list[int], list[int]]:
+        """Ids of the (positive, negative) answers.
+
+        An answer counts with and without a leading space, whichever of the two is one token:
+        after a prefix such as ``Answer:`` the model writes `` True``, at the start of a turn ``True``.
+        """
         if isinstance(answer_tokens, str) or len(answer_tokens) != 2:
             raise ValueError("answer_tokens must be a (positive, negative) pair of strings")
-        ids = []
+        ids: list[list[int]] = []
         for token in answer_tokens:
-            encoded = self.tokenizer.encode(token, add_special_tokens=False)
-            if len(encoded) != 1:
-                raise ValueError(f"answer token {token!r} is {len(encoded)} tokens for {self.model_id}; it must be one")
-            ids.append(int(encoded[0]))
-        if ids[0] == ids[1]:
+            encoded = [self.tokenizer.encode(variant, add_special_tokens=False) for variant in (token, " " + token)]
+            single = [int(variant[0]) for variant in encoded if len(variant) == 1]
+            if not single:
+                raise ValueError(f"answer token {token!r} is not a single token for {self.model_id}")
+            ids.append(single)
+        if set(ids[0]) & set(ids[1]):
             raise ValueError("the two answer tokens must differ")
         return ids[0], ids[1]
 
@@ -79,6 +88,10 @@ class Qwen3TextAdapter(ModelAdapter):
                 raise ValueError("each message must be a dict with a 'role' and a 'content'")
             if not isinstance(message.get("content"), str):
                 raise ValueError("message content must be a string: this server serves text only, not images")
-        return self.tokenizer.apply_chat_template(
+        prefix = ""
+        if messages[-1]["role"] == "assistant":
+            prefix, messages = messages[-1]["content"], messages[:-1]
+        prompt = self.tokenizer.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
         )
+        return prompt + prefix

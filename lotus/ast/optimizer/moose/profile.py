@@ -151,7 +151,7 @@ def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.Cost
     result = StageProfile(cost=oracle_cost, keep=float(np.mean(labels)) if labels else 1.0, labels=labels)
 
     helper = lotus.settings.helper_lm
-    if helper is None:
+    if not isinstance(helper, lotus.models.LM):
         result.note = "no helper_lm is configured"
     elif node.strategy in (ReasoningStrategy.COT, ReasoningStrategy.ZS_COT):
         result.note = "a helper LM cannot answer with chain-of-thought"

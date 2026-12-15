@@ -1,8 +1,15 @@
 """Early-exit engine and server on a toy model: a random 4-layer Qwen3 with a byte-level tokenizer, on the CPU."""
 
+import math
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import pandas as pd
 import pytest
 import torch
 
+import lotus
 from lotus.early_exit.adapters import Qwen3TextAdapter
 from lotus.early_exit.engine import EarlyExitEngine, UnknownIdError
 from lotus.early_exit.head import (
@@ -14,6 +21,8 @@ from lotus.early_exit.head import (
     roc_auc,
     train_head,
 )
+from lotus.models import LM, EarlyExitLM, EarlyExitProxy
+from lotus.types import CascadeArgs, ProxyModel
 
 pytest.importorskip("flask")
 
@@ -89,6 +98,12 @@ def first_feature_head():
 
 def test_exit_then_continue_matches_full_forward(adapter):
     messages = chats(TEXTS[:10])  # seven different prompt lengths
+    # A trailing assistant message is the start of the answer, such as the "Answer:" of a Lotus filter.
+    answer_start = {"role": "assistant", "content": "Answer:"}
+    assert (
+        adapter.apply_chat_template(messages[0] + [answer_start])
+        == adapter.apply_chat_template(messages[0]) + "Answer:"
+    )
     full = EarlyExitEngine(adapter, batch_size=16).capture(messages, [2], ANSWER_TOKENS)
     engine = EarlyExitEngine(adapter, batch_size=3)  # other batches, so other padding, than the full forward
 
@@ -245,3 +260,67 @@ def test_http_round_trip(adapter):
     image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}]}]
     rejected = client.post("/capture", json={"messages": [image], "layers": [2], "answer_tokens": ANSWER_TOKENS})
     assert rejected.status_code == 400 and "images" in rejected.get_json()["error"]
+
+
+################################################################################
+# sem_filter with ProxyModel.EARLY_EXIT
+################################################################################
+
+
+@pytest.fixture
+def served(adapter):
+    """Lotus configured with the toy model behind the HTTP client."""
+    from lotus.early_exit.server import create_app
+
+    app = create_app(EarlyExitEngine(adapter, batch_size=16))
+    client = httpx.Client(transport=httpx.WSGITransport(app=app), base_url="http://toy")
+    lm = EarlyExitLM("toy/qwen3", client=client)
+    head = HeadConfig(layer1=(16,), layer2=(32,), epochs=30)
+    lotus.settings.configure(lm=lm, helper_lm=EarlyExitProxy(lm, exit_layers=[2, 3], head=head), enable_cache=False)
+    yield lm
+    lotus.settings.configure(helper_lm=None)
+
+
+def test_sem_filter_learns_an_exit_head_and_reuses_it(served):
+    words = ["alpha", "beta", "gamma", "delta", "kappa", "omega", "sigma"]
+    df = pd.DataFrame({"text": [f"{words[i % 7]} {i} " + words[(i * 3) % 7] * (i % 4) for i in range(200)]})
+    # A random model only varies its answer with the end of the prompt, so the "Answer:" prefix that
+    # follows Lotus's default prompt is left out here by giving a system prompt.
+    call = {"return_stats": True, "output_tokens": ("A", "C"), "system_prompt": "Decide."}
+    args = CascadeArgs(
+        proxy_model=ProxyModel.EARLY_EXIT,
+        recall_target=0.7,
+        precision_target=0.7,
+        sampling_percentage=0.5,
+        cascade_IS_random_seed=0,
+    )
+
+    out, stats = df.sem_filter("{text} is nice", cascade_args=args, **call)
+    learned = stats["cascade_args"]
+    assert learned.early_exit_layer in (2, 3) and Path(learned.early_exit_head).exists()
+    assert learned.filter_neg_cascade_threshold <= learned.filter_pos_cascade_threshold
+    # Half of the rows are the sample, answered by the full model; some of the others stop early.
+    assert 0 < stats["filters_resolved_by_helper_model"] <= 100
+
+    # With the layer, head and thresholds given, nothing is learned again.
+    with patch.object(served, "capture", side_effect=AssertionError("a second capture")):
+        again, stats = df.sem_filter("{text} is nice", cascade_args=learned, **call)
+    assert stats["filters_resolved_by_helper_model"] > 100
+
+    # Thresholds that never fire send every row through the whole model: the reference answer.
+    never = {"filter_pos_cascade_threshold": math.inf, "filter_neg_cascade_threshold": -math.inf}
+    reference, stats = df.sem_filter("{text} is nice", cascade_args=learned.model_copy(update=never), **call)
+    assert stats["filters_resolved_by_helper_model"] == 0
+    correct = len(out.index.intersection(reference.index))
+    assert correct / len(out) > 0.7 and correct / len(reference) > 0.7
+
+    # The same model answers any other operator by ordinary generation.
+    answer = served([[{"role": "user", "content": "hi"}]], logprobs=True, max_completion_tokens=3)
+    assert len(answer.outputs) == 1 and [len(token.top_logprobs) for token in answer.logprobs[0]] == [10, 10, 10]
+
+
+def test_early_exit_needs_the_served_model():
+    lotus.settings.configure(lm=LM(model="gpt-4o-mini"), helper_lm=None)
+    df = pd.DataFrame({"text": ["a", "b"]})
+    with pytest.raises(ValueError, match="EarlyExitLM"):
+        df.sem_filter("{text} is nice", cascade_args=CascadeArgs(proxy_model=ProxyModel.EARLY_EXIT))

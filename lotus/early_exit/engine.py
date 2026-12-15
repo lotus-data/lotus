@@ -38,6 +38,12 @@ def _hidden(output: Any) -> torch.Tensor:
     return output[0] if isinstance(output, tuple) else output
 
 
+def _log_odds(logits: torch.Tensor, answer_ids: tuple[list[int], list[int]]) -> list[float]:
+    """Log of the positive answer's probability over the negative's, per row."""
+    positive, negative = (torch.logsumexp(logits[:, ids], dim=-1) for ids in answer_ids)
+    return (positive - negative).tolist()
+
+
 def _serialized(method: Method) -> Method:
     """Run an engine method under the engine's lock: requests share one model, its hooks and its layer list."""
 
@@ -168,14 +174,15 @@ class EarlyExitEngine:
         """One full forward per batch: oracle log-odds per row and seconds per row to reach each layer.
 
         The last-token hidden states at ``layers`` stay here, in the model's dtype on the CPU,
-        under the returned capture id until ``train_heads`` uses them.
+        under the returned capture id until ``train_heads`` uses them. With no layers nothing is
+        kept and the capture id is ``None``.
         """
-        if not isinstance(layers, (list, tuple)) or not layers:
-            raise ValueError("layers must be a non-empty list of layer numbers")
+        if not isinstance(layers, (list, tuple)):
+            raise ValueError("layers must be a list of layer numbers")
         layers = [self._check_layer(layer) for layer in layers]
         if len(set(layers)) != len(layers):
             raise ValueError("layers must not repeat a layer")
-        pos_id, neg_id = self.adapter.answer_token_ids(answer_tokens)
+        answer_ids = self.adapter.answer_token_ids(answer_tokens)
         prompts = self._encode(messages)
         features: dict[int, list[torch.Tensor]] = {layer: [] for layer in layers}
         reached = dict.fromkeys(layers, 0.0)
@@ -202,14 +209,16 @@ class EarlyExitEngine:
             for layer in layers:
                 reached[layer] += grabbed[layer][0] - start
                 features[layer].append(grabbed[layer][1].cpu())
-            log_odds.extend((logits[:, pos_id] - logits[:, neg_id]).tolist())
+            log_odds.extend(_log_odds(logits, answer_ids))
         if self._continuation is None:
             self._continuation = self._probe(prompts[: self.batch_size])
-        capture_id = uuid.uuid4().hex
-        self._captures[capture_id] = (
-            {layer: torch.cat(parts) for layer, parts in features.items()},
-            torch.tensor(log_odds),
-        )
+        capture_id = None
+        if layers:
+            capture_id = uuid.uuid4().hex
+            self._captures[capture_id] = (
+                {layer: torch.cat(parts) for layer, parts in features.items()},
+                torch.tensor(log_odds),
+            )
         return {
             "capture_id": capture_id,
             "log_odds": log_odds,
@@ -278,7 +287,7 @@ class EarlyExitEngine:
         layer = self._check_layer(layer)
         pos_threshold = math.inf if pos_threshold is None else float(pos_threshold)
         neg_threshold = -math.inf if neg_threshold is None else float(neg_threshold)
-        pos_id, neg_id = self.adapter.answer_token_ids(answer_tokens)
+        answer_ids = self.adapter.answer_token_ids(answer_tokens)
         if head_id not in self._heads:
             raise UnknownIdError(f"unknown head_id {head_id!r}; upload the head with load_head")
         head_layer, head = self._heads[head_id]
@@ -294,7 +303,7 @@ class EarlyExitEngine:
 
         def finish(rows: list[tuple[int, torch.Tensor]]) -> None:
             logits = self._continue(layer, [state for _, state in rows])
-            for (i, _), value in zip(rows, (logits[:, pos_id] - logits[:, neg_id]).tolist()):
+            for (i, _), value in zip(rows, _log_odds(logits, answer_ids)):
                 log_odds[i], decisions[i] = value, value > 0
 
         start = self._clock()

@@ -6,6 +6,7 @@ from numpy.typing import NDArray
 
 import lotus
 from lotus.cache import operator_cache
+from lotus.early_exit.filter import early_exit_filter
 from lotus.templates import task_instructions
 from lotus.types import (
     CascadeArgs,
@@ -432,7 +433,8 @@ class SemFilterDataframe:
 
         proxy_model: ProxyModel | None = None
         helper_output: SemanticFilterOutput | None = None
-        if cascade_args:
+        early_exit = cascade_args is not None and cascade_args.proxy_model == ProxyModel.EARLY_EXIT
+        if cascade_args and not early_exit:
             for token_str in output_tokens:
                 token_ids = lotus.settings.lm.encode_text(token_str)
                 if len(token_ids) != 1:
@@ -444,7 +446,7 @@ class SemFilterDataframe:
             proxy_model = cascade_args.proxy_model
             # Get the proxy scores
             if proxy_model == ProxyModel.HELPER_LM:
-                if not lotus.settings.helper_lm:
+                if not isinstance(lotus.settings.helper_lm, lotus.models.LM):
                     raise ValueError("Helper LM must be set in settings")
 
                 for token_str in output_tokens:
@@ -535,7 +537,25 @@ class SemFilterDataframe:
             stats["cascade_args"].filter_pos_cascade_threshold = pos_cascade_threshold
             stats["cascade_args"].filter_neg_cascade_threshold = neg_cascade_threshold
 
-        if pos_cascade_threshold is not None and neg_cascade_threshold is not None:
+        if early_exit:
+            assert cascade_args is not None
+            # The proxy is the main LM's own first layers: the server stops the rows an exit head
+            # is confident about and continues the others from the layer they stopped at.
+            prompts = [
+                task_instructions.filter_formatter(
+                    lotus.settings.lm,
+                    doc,
+                    formatted_main_usr_instr,
+                    examples_multimodal_data,
+                    examples_answers,
+                    system_prompt=system_prompt,
+                    output_tokens=output_tokens,
+                )
+                for doc in main_multimodal_data
+            ]
+            exit_outputs, exit_stats = early_exit_filter(prompts, cascade_args, output_tokens, system_prompt, strategy)
+            stats.update(exit_stats)
+        elif pos_cascade_threshold is not None and neg_cascade_threshold is not None:
             stats["filters_resolved_by_helper_model"] = 0
             stats["filters_resolved_by_large_model"] = 0
 
@@ -625,6 +645,11 @@ class SemFilterDataframe:
             outputs = output.outputs
             raw_outputs = output.raw_outputs
             explanations = output.explanations
+
+        if early_exit:
+            outputs = exit_outputs
+            raw_outputs = [output_tokens[0] if kept else output_tokens[1] for kept in outputs]
+            explanations = [None] * len(outputs)
 
         if not return_all:
             # find indices where output is True
