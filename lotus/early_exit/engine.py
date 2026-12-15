@@ -18,7 +18,7 @@ from typing import Any, Callable, Sequence, TypeVar, cast
 import torch
 from torch import nn
 
-from lotus.early_exit.adapters import ModelAdapter
+from lotus.early_exit.adapters import ModelAdapter, Prompt
 from lotus.early_exit.head import EarlyExitHead, HeadConfig, head_from_bytes, train_head
 
 Chat = list[dict[str, Any]]
@@ -114,11 +114,11 @@ class EarlyExitEngine:
         decode = self.tokenizer.decode
         rows = []
         for batch in self._batches(self._encode(messages)):
+            start = self._clock()
             inputs = self._pad(batch)
             mask, position = inputs["attention_mask"], inputs["position_ids"][:, -1:]
             finished = [False] * len(batch)
             steps = []
-            start = self._clock()
             with torch.no_grad():
                 output = self.model(**inputs, use_cache=True, logits_to_keep=1)
                 while True:
@@ -189,6 +189,8 @@ class EarlyExitEngine:
         full_seconds = 0.0
         log_odds: list[float] = []
         for batch in self._batches(prompts):
+            # The clock starts before the inputs are built: with images, that runs the vision tower.
+            start = self._clock()
             inputs = self._pad(batch)
             grabbed: dict[int, tuple[float, torch.Tensor]] = {}
 
@@ -200,7 +202,6 @@ class EarlyExitEngine:
 
             handles = [self._layers[layer - 1].register_forward_hook(grab(layer)) for layer in layers]
             try:
-                start = self._clock()
                 logits = self._logits(**inputs)
                 full_seconds += self._clock() - start
             finally:
@@ -367,15 +368,13 @@ class EarlyExitEngine:
             torch.cuda.synchronize(self.device)
         return time.perf_counter()
 
-    def _encode(self, messages: Sequence[Chat]) -> list[list[int]]:
-        """Token ids of every row's rendered prompt."""
+    def _encode(self, messages: Sequence[Chat]) -> list[Prompt]:
+        """Every row's prompt."""
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a non-empty list holding one list of chat messages per row")
-        return [
-            self.tokenizer.encode(self.adapter.apply_chat_template(chat), add_special_tokens=False) for chat in messages
-        ]
+        return [self.adapter.encode(chat) for chat in messages]
 
-    def _batches(self, prompts: list[list[int]]) -> list[list[list[int]]]:
+    def _batches(self, prompts: list[Prompt]) -> list[list[Prompt]]:
         return [prompts[i : i + self.batch_size] for i in range(0, len(prompts), self.batch_size)]
 
     def _mask(self, lengths: Sequence[int]) -> dict[str, torch.Tensor]:
@@ -388,12 +387,17 @@ class EarlyExitEngine:
         mask = torch.tensor([[0] * (width - length) + [1] * length for length in lengths], device=self.device)
         return {"attention_mask": mask, "position_ids": (mask.cumsum(-1) - 1).masked_fill(mask == 0, 1)}
 
-    def _pad(self, batch: Sequence[Sequence[int]]) -> dict[str, torch.Tensor]:
-        """Left-padded model inputs of one batch of prompts."""
+    def _pad(self, batch: Sequence[Prompt]) -> dict[str, torch.Tensor]:
+        """Left-padded model inputs of one batch of prompts: token ids, or embeddings if a row has images."""
         width = max(len(row) for row in batch)
+        mask = self._mask([len(row) for row in batch])
+        if any(row.vision is not None for row in batch):
+            embeds = [self.adapter.embed(row) for row in batch]
+            padded = [nn.functional.pad(row, (0, 0, width - len(row), 0)) for row in embeds]
+            return {"inputs_embeds": torch.stack(padded), **mask}
         pad = self.tokenizer.pad_token_id
-        ids = torch.tensor([[pad] * (width - len(row)) + list(row) for row in batch], device=self.device)
-        return {"input_ids": ids, **self._mask([len(row) for row in batch])}
+        ids = torch.tensor([[pad] * (width - len(row)) + row.ids for row in batch], device=self.device)
+        return {"input_ids": ids, **mask}
 
     @torch.no_grad()
     def _logits(self, **inputs: torch.Tensor) -> torch.Tensor:
@@ -434,7 +438,7 @@ class EarlyExitEngine:
         finally:
             decoder.layers = layers
 
-    def _probe(self, prompts: list[list[int]]) -> dict[str, float]:
+    def _probe(self, prompts: list[Prompt]) -> dict[str, float]:
         """Measure ``a`` and ``b`` of the continuation cost ``a + B * b * (N - L)`` seconds.
 
         Two timed continuations from the middle layer: the whole batch, then its longest row alone

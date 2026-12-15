@@ -23,8 +23,39 @@ LOTUS's own server:
     python -m lotus.early_exit.server --model Qwen/Qwen3-8B --port 8000 --device cuda:0
 
 Options: ``--revision``, ``--host`` (default ``127.0.0.1``), ``--port``,
-``--device``, ``--dtype`` (``bfloat16`` on a GPU) and ``--batch-size``. The
-server currently supports Qwen3 text models.
+``--device``, ``--dtype`` (``bfloat16`` on a GPU), ``--batch-size`` and
+``--adapter``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 20 45 35
+
+   * - ``--adapter``
+     - Models
+     - Reads
+   * - ``qwen3``
+     - Qwen3 text models, such as ``Qwen/Qwen3-8B``
+     - text
+   * - ``llava-next``
+     - LLaVA-NeXT, such as ``llava-hf/llama3-llava-next-8b-hf``
+     - text and images
+   * - ``smolvlm``
+     - SmolVLM, such as ``HuggingFaceTB/SmolVLM2-2.2B-Instruct``
+     - text and images
+
+Without ``--adapter`` the server picks ``llava-next`` or ``smolvlm`` when the
+model id contains that name, and ``qwen3`` otherwise. The image models' own
+processors need ``torchvision``, and SmolVLM's also ``num2words``.
+
+With an image model, a filter on an image column works the same way: a row's
+images go through the vision tower once, and the exit is in the text decoder.
+
+.. code-block:: python
+
+    from lotus.dtype_extensions import ImageArray
+
+    df = pd.DataFrame({"photo": ImageArray(paths)})
+    df.sem_filter("The {photo} shows a damaged parcel", cascade_args=cascade_args)
 
 Using It
 --------

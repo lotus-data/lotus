@@ -18,7 +18,7 @@ from flask import Flask, jsonify, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from lotus.early_exit.adapters import Qwen3TextAdapter
+from lotus.early_exit.adapters import LlavaNextAdapter, ModelAdapter, Qwen3TextAdapter, SmolVLMAdapter
 from lotus.early_exit.engine import EarlyExitEngine, UnknownIdError
 
 
@@ -86,6 +86,14 @@ def create_app(engine: EarlyExitEngine) -> Flask:
     return app
 
 
+#: The model families the server can load.
+ADAPTERS: dict[str, type[ModelAdapter]] = {
+    "qwen3": Qwen3TextAdapter,
+    "llava-next": LlavaNextAdapter,
+    "smolvlm": SmolVLMAdapter,
+}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Serve a model for early-exit semantic filters.")
     parser.add_argument("--model", required=True, help="Hugging Face model id or local path")
@@ -100,9 +108,16 @@ def main() -> None:
         help="default: bfloat16 on CUDA, float32 elsewhere",
     )
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--adapter",
+        choices=sorted(ADAPTERS),
+        default=None,
+        help="default: llava-next or smolvlm if the model id names one, else qwen3",
+    )
     args = parser.parse_args()
 
-    adapter = Qwen3TextAdapter(args.model, args.revision)
+    name = args.adapter or next((name for name in ("llava-next", "smolvlm") if name in args.model.lower()), "qwen3")
+    adapter = ADAPTERS[name](args.model, args.revision)
     adapter.load(args.device, None if args.dtype is None else getattr(torch, args.dtype))
     create_app(EarlyExitEngine(adapter, args.batch_size)).run(host=args.host, port=args.port)
 

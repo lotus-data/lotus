@@ -84,6 +84,10 @@ class EarlyExitLM(LM):
                 progress.update(len(chunk))
         return responses
 
+    def is_reasoning_model(self) -> bool:
+        """The server writes the answer directly: thinking is disabled in its prompt."""
+        return False
+
     def _update_stats(self, response: ModelResponse, is_cached: bool = False) -> None:
         """Count the tokens of a response. A model served here has no price, so none is looked up."""
         if not hasattr(response, "usage"):

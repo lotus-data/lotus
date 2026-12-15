@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import lotus
-from lotus.early_exit.adapters import Qwen3TextAdapter
+from lotus.early_exit.adapters import LlavaNextAdapter, Prompt, Qwen3TextAdapter, SmolVLMAdapter
 from lotus.early_exit.engine import EarlyExitEngine, UnknownIdError
 from lotus.early_exit.head import (
     EarlyExitHead,
@@ -90,9 +90,9 @@ def chats(texts):
     return [[{"role": "system", "content": "Decide."}, {"role": "user", "content": text}] for text in texts]
 
 
-def first_feature_head():
+def first_feature_head(hidden_size=HIDDEN_SIZE):
     """A hand-made head whose logit is the first feature: ``relu(x0) - relu(-x0)``."""
-    head = EarlyExitHead(HIDDEN_SIZE, (2, 2))
+    head = EarlyExitHead(hidden_size, (2, 2))
     with torch.no_grad():
         for parameter in head.parameters():
             parameter.zero_()
@@ -120,6 +120,47 @@ def test_exit_then_continue_matches_full_forward(adapter):
         assert out["exited"] == [False] * 10
         assert out["log_odds"] == pytest.approx(full["log_odds"], abs=1e-4)
         assert out["decisions"] == [value > 0 for value in full["log_odds"]]
+
+
+class ToyImageAdapter(ToyAdapter):
+    """The toy model with images: an image is three embeddings put in front of the text."""
+
+    def encode(self, messages):
+        image = next((part["image"] for part in messages[-1]["content"] if "image" in part), None)
+        text = "".join(part.get("text", "") for part in messages[-1]["content"])
+        ids = self.tokenizer.encode(self.apply_chat_template(messages[:-1] + [{"role": "user", "content": text}]))
+        return (
+            Prompt(ids) if image is None else Prompt([0, 0, 0] + ids, {"pixels": torch.full((3, HIDDEN_SIZE), image)})
+        )
+
+    def embed(self, prompt):
+        embeds = self.model.get_input_embeddings()(torch.tensor(prompt.ids)).detach()
+        if prompt.vision is not None:
+            embeds[:3] = prompt.vision["pixels"]
+        return embeds
+
+
+def test_rows_with_images_exit_and_continue(adapter):
+    image_adapter = ToyImageAdapter("toy/image")
+    image_adapter.model, image_adapter.tokenizer = adapter.model, adapter.tokenizer
+
+    def chat(text, image=None):
+        parts = [{"text": text}] + ([] if image is None else [{"image": image}])
+        return [{"role": "system", "content": "Decide."}, {"role": "user", "content": parts}]
+
+    # Rows with and without an image share batches; the same text with another image is another row.
+    messages = [chat(text, None if i % 3 == 0 else 0.5 * i) for i, text in enumerate(TEXTS[:9])]
+    messages.append(chat(TEXTS[8], -3.0))
+    full = EarlyExitEngine(image_adapter, batch_size=16).capture(messages, [2], ANSWER_TOKENS)
+    assert full["log_odds"][8] != pytest.approx(full["log_odds"][9], abs=1e-3)
+
+    engine = EarlyExitEngine(image_adapter, batch_size=3)
+    head_id = engine.load_head(2, first_feature_head().to_bytes())
+    out = engine.exit(messages, 2, head_id, pos_threshold=2.0, neg_threshold=-1.0, answer_tokens=ANSWER_TOKENS)
+    assert out["log_odds"] == pytest.approx(full["log_odds"], abs=1e-4)
+    # A row without an image is the row the text-only adapter sees.
+    text_only = EarlyExitEngine(adapter).capture(chats([TEXTS[0]]), [], ANSWER_TOKENS)
+    assert full["log_odds"][0] == pytest.approx(text_only["log_odds"][0], abs=1e-4)
 
 
 def test_confident_rows_stop_at_exit_layer(adapter):
@@ -455,6 +496,57 @@ def test_early_exit_filter_on_qwen3():
     read = set(df.sem_filter(instruction, cascade_args=args.model_copy(update=never))["Text"])
     written = set(df.sem_filter(instruction)["Text"])
     assert len(read ^ written) <= len(df) // 20
+    lotus.settings.configure(helper_lm=None)
+
+
+@pytest.mark.skipif(
+    not (ENABLE_LOCAL_TESTS and torch.cuda.is_available()),
+    reason="Skipping test because local tests are not enabled or there is no GPU",
+)
+@pytest.mark.parametrize(
+    "adapter_class, model",
+    [(SmolVLMAdapter, "HuggingFaceTB/SmolVLM2-2.2B-Instruct"), (LlavaNextAdapter, "llava-hf/llama3-llava-next-8b-hf")],
+)
+def test_early_exit_filter_on_images(adapter_class, model, tmp_path):
+    from PIL import Image
+
+    from lotus.dtype_extensions import ImageArray
+    from lotus.early_exit.server import create_app
+    from lotus.templates import task_instructions
+
+    adapter = adapter_class(model)
+    adapter.load("cuda", torch.float32)
+    engine = EarlyExitEngine(adapter, batch_size=4)
+    client = httpx.Client(transport=httpx.WSGITransport(app=create_app(engine)), base_url="http://images")
+    lm = EarlyExitLM(model, client=client)
+    lotus.settings.configure(lm=lm, helper_lm=EarlyExitProxy(lm), enable_cache=False)
+
+    colours = {"red": (215, 30, 35), "blue": (30, 60, 200), "green": (30, 150, 60), "black": (10, 10, 10)}
+    names = [f"{colour}-{size}" for colour in colours for size in (224, 336, 448)]
+    for name in names:
+        colour, width = name.split("-")
+        Image.new("RGB", (int(width), 224), colours[colour]).save(tmp_path / f"{name}.png")
+    df = pd.DataFrame({"image": ImageArray([str(tmp_path / f"{name}.png") for name in names]), "name": names})
+
+    # The full model reads the image: it keeps the red ones.
+    never = CascadeArgs(
+        proxy_model=ProxyModel.EARLY_EXIT,
+        filter_pos_cascade_threshold=math.inf,
+        filter_neg_cascade_threshold=-math.inf,
+    )
+    kept = df.sem_filter("The {image} is mostly red", cascade_args=never)
+    assert sorted(kept["name"]) == sorted(name for name in names if name.startswith("red"))
+
+    # Rows that stop at the exit layer and continue give the full forward's answer.
+    docs = task_instructions.df2multimodal_info(df, ["image"])
+    prompts = [task_instructions.filter_formatter(lm, doc, "The {image} is mostly red") for doc in docs]
+    prompts = [chat + [{"role": "assistant", "content": "Answer:"}] for chat in prompts]
+    layer = engine.num_layers // 2
+    full = engine.capture(prompts, [layer], ("True", "False"))
+    head_id = engine.load_head(layer, first_feature_head(engine.hidden_size).to_bytes())
+    out = engine.exit(prompts, layer, head_id, pos_threshold=2.0, neg_threshold=-1.0)
+    assert out["exited"] == [False] * len(names)
+    assert out["log_odds"] == pytest.approx(full["log_odds"], abs=1e-2)
     lotus.settings.configure(helper_lm=None)
 
 
