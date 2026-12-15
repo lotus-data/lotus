@@ -175,6 +175,9 @@ class CascadeArgs(BaseModel):
     helper_filter_instruction: str | None = None
     cascade_IS_weight: float = 0.9
     cascade_num_calibration_quantiles: int = 50
+    # If False, helper-LM scores are the raw positive probabilities instead of per-batch quantile bins.
+    # Thresholds learned on one sample only transfer to other data on a batch-independent scale.
+    calibrate_proxy_scores: bool = True
     filter_pos_cascade_threshold: float | None = None
     filter_neg_cascade_threshold: float | None = None
 

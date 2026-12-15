@@ -482,7 +482,9 @@ class SemFilterDataframe:
                         helper_logprobs, output_tokens=output_tokens
                     )
                 )
-                proxy_scores = calibrate_llm_logprobs(formatted_helper_logprobs.positive_probs, cascade_args)
+                proxy_scores = formatted_helper_logprobs.positive_probs
+                if cascade_args.calibrate_proxy_scores:
+                    proxy_scores = calibrate_llm_logprobs(proxy_scores, cascade_args)
             elif proxy_model == ProxyModel.EMBEDDING_MODEL:
                 if not lotus.settings.rm:
                     raise ValueError("RM must be set in settings")

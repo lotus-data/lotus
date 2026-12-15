@@ -83,6 +83,10 @@ thresholds.
   sampling. Default: ``None``.
 - ``cascade_num_calibration_quantiles``: Number of quantile buckets used to
   calibrate helper-LM probabilities for filter cascades. Default: ``50``.
+- ``calibrate_proxy_scores``: Whether helper-LM probabilities are mapped to
+  quantile buckets of the current batch before thresholds are applied. Set to
+  ``False`` to compare the raw probabilities, which is required when thresholds
+  learned on one sample are reused on other data. Default: ``True``.
 
 Proxy Model Selection
 ~~~~~~~~~~~~~~~~~~~~~
