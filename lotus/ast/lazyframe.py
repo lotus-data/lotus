@@ -51,6 +51,7 @@ from .nodes import (
     SemSimJoinNode,
     SemTopKNode,
     SourceNode,
+    concat_unique,
 )
 
 if TYPE_CHECKING:
@@ -745,15 +746,23 @@ class LazyFrame:
     def concat(
         cls,
         objs: list["LazyFrame"] | "LazyFrame",
+        drop_duplicates: bool = False,
         **kwargs: Any,
     ) -> "LazyFrame":
-        """Concatenate one or more LazyFrame results via ``pd.concat``."""
+        """Concatenate one or more LazyFrame results via ``pd.concat``.
+
+        Args:
+            objs: The LazyFrames to concatenate.
+            drop_duplicates: Drop duplicate rows from the result, which makes it the union of
+                the inputs as sets of rows.
+            **kwargs: Passed to ``pd.concat``.
+        """
         if isinstance(objs, LazyFrame):
             objs = [objs]
         else:
             objs = list(objs)
 
-        return cls.from_fn(pd.concat, objs, **kwargs)
+        return cls.from_fn(concat_unique if drop_duplicates else pd.concat, objs, **kwargs)
 
     # ------------------------------------------------------------------
     # Execution

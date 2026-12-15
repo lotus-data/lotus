@@ -278,8 +278,9 @@ def sem_join_cascade(
         bar_format="{l_bar}{bar} {n}/{total} LM calls [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
     )
     # Send low confidence rows to large LM
+    # One entry per left row, in the order of the ids below: two rows may hold the same text.
     left_multimodal_data = task_instructions.df2multimodal_info(
-        helper_low_conf[[col1_label]].drop_duplicates(), [col1_label]
+        helper_low_conf.drop_duplicates(subset="_left_id")[[col1_label]], [col1_label]
     )
 
     all_docs = []
@@ -361,12 +362,15 @@ def run_sem_sim_join(l1: pd.Series, l2: pd.Series, col1_label: str, col2_label: 
     else:
         lotus.logger.error("l1 must be a pandas Series or DataFrame")
 
-    l2_df = l2.to_frame(name=col2_label)
+    # The index holds one vector per row of l2, in order, so l2 is searched by position and the
+    # ids are mapped back to its labels afterwards. l2 may be a filtered frame.
+    l2_df = l2.reset_index(drop=True).to_frame(name=col2_label)
     l2_df = l2_df.sem_index(col2_label, f"{col2_label}_index")
 
     K = len(l2)
     # Run sem_sim_join as helper on the sampled data
     out = l1_df.sem_sim_join(l2_df, left_on=col1_label, right_on=col2_label, K=K, keep_index=True)
+    out["_right_id"] = l2.index[out["_right_id"].to_numpy(dtype=int)].to_numpy()
 
     # Correct helper scores
     out["_scores"] = calibrate_sem_sim_join(out["_scores"].tolist())

@@ -1,7 +1,12 @@
+import itertools
+import math
+
 import numpy as np
 import pytest
 
 from lotus.ast.optimizer.moose import accuracy, solver
+from lotus.ast.optimizer.moose.groups import Groups, Step, solve_groups
+from lotus.ast.optimizer.moose.types import OperatingPoint
 
 C_PROXY, C_ORACLE = 0.15, 1.0
 
@@ -174,6 +179,41 @@ def test_allocation_matches_the_moose_reference(
     assert tuple(plan.plan[k].pi for k in menus) == pytest.approx(expected["pi"], rel=1e-9)
     assert tuple(plan.plan[k].rho for k in menus) == pytest.approx(expected["rho"], rel=1e-9)
     assert plan.cost == pytest.approx(expected["cost"], rel=1e-9)
+
+
+def cascade_point(bound, r):
+    return OperatingPoint(bound, bound, r, 1.0, -math.log(bound), -math.log(bound), 0.2, 0.8, proxy_impl_id="proxy")
+
+
+def test_two_table_search_agrees_with_brute_force():
+    # A filter on each of two tables and the join between them. The target leaves room for two
+    # of the three cascades.
+    after = frozenset()
+    steps = [
+        Step(frozenset([0]), 0.5, after),
+        Step(frozenset([1]), 0.2, after),
+        Step(frozenset([0, 1]), 0.05, after, left=frozenset([0]), right=frozenset([1])),
+    ]
+    groups = Groups([1000.0, 50.0], steps)
+    menus = [
+        [exact_point(1.0, 0.5), cascade_point(0.96, 0.2)],
+        [exact_point(1.0, 0.2), cascade_point(0.96, 0.2)],
+        [exact_point(1.0, 0.05), cascade_point(0.97, 0.1)],
+    ]
+    side_costs = [0.0, 0.0, 0.01]
+    target = (0.9, 0.9)
+
+    brute = math.inf
+    for order in itertools.permutations(range(3)):
+        for points in itertools.product(*menus):
+            if math.prod(p.pi for p in points) >= target[0]:
+                brute = min(brute, groups.cost(order, points, side_costs))
+
+    cost, order, points = solve_groups(groups, menus, side_costs, target)
+    assert cost == pytest.approx(brute)
+    # Both filters run on their own table before the join, which keeps its cascade.
+    assert order[-1] == 2
+    assert [p.pure_oracle for p in points] == [False, True, False]
 
 
 @pytest.mark.parametrize(

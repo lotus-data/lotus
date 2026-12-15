@@ -4,10 +4,12 @@ Multi-Operator Optimization with MOOSE
 ``MooseOptimizer`` tunes a whole LazyFrame pipeline for one accuracy target.
 It profiles every operator on a sample, then chooses
 
-- the order of the operators,
+- the order of the operators, including on which side of a join each one runs,
 - for each ``sem_filter``, whether to use a cascade and with which proxy (the
-  helper LM, or an early exit from the main LM and at which layer), and
-- the two cascade thresholds of each such filter,
+  helper LM, or an early exit from the main LM and at which layer),
+- for each ``sem_join``, whether to compare embeddings before asking the main
+  LM, and
+- the two cascade thresholds of each such filter and join,
 
 so that the pipeline is as cheap as possible while its result keeps a
 precision and a recall target relative to running every operator with the
@@ -62,8 +64,13 @@ least ``recall_target`` of the reference result.
 - Thresholds are certified with Clopper-Pearson bounds on the sample, corrected
   for the number of thresholds and proxies tried.
 - ``failure_probability`` is split evenly over the tuned operators.
-- The bounds of consecutive operators multiply. This assumes that an operator
-  run with the main LM does not amplify the errors of its input.
+- The bounds of consecutive operators multiply, and so do the bounds of the two
+  inputs of a join. This assumes that an operator run with the main LM does not
+  amplify the errors of its input.
+- A ``concat`` is as accurate as its least accurate input. With
+  ``drop_duplicates=True`` see `Unions`_.
+- After choosing a plan the optimizer derives its bounds again from these
+  rules alone, and keeps the pipeline unchanged if they miss the target.
 
 Parameters
 ----------
@@ -95,10 +102,15 @@ Parameters
      - Profile on a uniform subsample of ``train_data``
    * - ``table_sizes``
      - ``None``
-     - Rows at execution, if different from ``train_data``
+     - Rows at execution, if different from ``train_data``: a number, or one
+       per table, keyed like ``train_data``
+   * - ``join_sample_ratio``
+     - ``0.05``
+     - Share of the pairs of a join's two samples that the main LM labels (at
+       least 200 pairs)
    * - ``assume_whole_table_preserves_accuracy``
      - ``False``
-     - Tune filters that run before a top-K, ``head`` or dedup
+     - Tune filters and joins that run before a top-K, ``head`` or dedup
    * - ``profile_path``
      - ``None``
      - Save the profile, or reuse a saved one
@@ -115,7 +127,7 @@ Cost
 - ``"dollars"``: the price of the tokens used. Raises for a model without a
   price, such as a locally served one.
 - A mapping such as ``{"lm": 1.0, "helper_lm": 0.1, "rm": 0.001}``: the cost of
-  one call to each model, in any unit.
+  one call to each model, in any unit. Without ``"rm"``, embeddings are free.
 - A function ``fn(node, model) -> float``: the same, per operator.
 
 .. code-block:: python
@@ -133,14 +145,16 @@ same plan.
 Which Operators Move
 --------------------
 
-Only ``sem_filter`` has thresholds to tune. Other operators run as written;
-the optimizer only decides where they go.
+Only ``sem_filter`` and ``sem_join`` have thresholds to tune. Other operators
+run as written; the optimizer only decides where they go.
 
 - Two operators keep their order when one reads a column the other writes or
   removes.
-- ``sem_map``, ``sem_extract``, the judges and column selections treat each row
-  on its own and move freely within those column dependencies. A map that no
-  filter depends on is moved after the filters, where it runs on fewer rows.
+- ``sem_map``, ``sem_extract`` and the judges treat each row on its own and move
+  freely within those column dependencies. A map that no filter depends on is
+  moved after the filters, where it runs on fewer rows.
+- ``drop`` and ``rename`` of columns move the same way. A column selection
+  ``lf[["a", "b"]]`` drops every other column, so only filters cross it.
 - ``sem_search``, ``sem_topk``, ``sem_dedup``, ``head``, ``tail``,
   ``nlargest``, ``nsmallest`` and ``drop_duplicates`` depend on which rows are
   present. A filter never crosses them; a map does.
@@ -148,11 +162,94 @@ the optimizer only decides where they go.
   only moves across semantic filters.
 - Nothing moves across any other pandas method, or across ``sem_agg``.
 
-Filters that run before a top-K, ``head`` or dedup stay on the main LM by
-default: if the input of a top-K misses some rows, the missing rows may be
-exactly the top K. ``assume_whole_table_preserves_accuracy=True`` tunes them
-anyway. Filters that run before an operator the optimizer knows nothing about
+Filters and joins that run before a top-K, ``head`` or dedup stay on the main
+LM by default: if the input of a top-K misses some rows, the missing rows may
+be exactly the top K. ``assume_whole_table_preserves_accuracy=True`` tunes them
+anyway. Those that run before an operator the optimizer knows nothing about
 always stay on the main LM.
+
+Joins
+-----
+
+A pipeline may contain any number of ``sem_join``, inner ``merge`` and
+``sem_sim_join`` operators, and a join's right input may be a DataFrame or
+another LazyFrame with operators and joins of its own.
+
+.. code-block:: python
+
+    lotus.settings.configure(lm=lm, helper_lm=helper, rm=rm, vs=FaissVS())
+
+    pipeline = (
+        LazyFrame()
+        .sem_join(teams, "The {ticket} should be handled by the team that {team}")
+        .sem_filter("The {ticket} reports a defect, not a feature request")
+        .sem_filter("The {team} is on call at night")
+    )
+    optimized = pipeline.optimize([MooseOptimizer(0.9, 0.9)], train_data=sample_df)
+
+- An operator that reads the columns of one table may run on that table
+  before the join, or on the joined rows after it. Here both filters move
+  before the join, the second one into the join's right input, so the join
+  compares fewer pairs. The optimizer weighs this against running a costly
+  operator on a table most of whose rows the join would drop.
+- The order of several joins is chosen the same way. An operator that reads
+  columns of two tables waits for the join between them.
+- ``sem_join`` is tuned like a filter, on a uniform sample of the pairs of its
+  two inputs' samples. Its proxy is the similarity of the two columns'
+  embeddings, so it needs ``rm`` and ``vs`` in the settings. Pairs the proxy
+  is sure of are accepted or rejected; the main LM sees the rest. Matches are
+  usually rare among pairs, so certifying a join takes more labelled pairs
+  than a filter takes rows: raise ``join_sample_ratio`` if the join stays on
+  the main LM.
+- An inner ``merge`` on named columns is an exact join. It costs nothing, and
+  operators move across it like across a ``sem_join``.
+- ``sem_sim_join`` gives each left row its ``K`` nearest right rows, whatever
+  the other left rows are. Operators on the left table move across it; its
+  right input is used as written.
+- A join whose inputs share column names renames them (``name:left``,
+  ``name:right``, or the ``merge`` suffixes). Nothing moves across such a join.
+- Before a ``head`` or ``tail`` every join stays where it was written and on
+  the main LM, because a join's row order depends on the plan.
+- A pandas ``filter`` and a column selection do not cross joins.
+
+Each source table needs calibration data. Pass ``train_data`` as a mapping
+from each source LazyFrame to its sample, exactly as for ``execute``:
+
+.. code-block:: python
+
+    tickets, teams = LazyFrame(), LazyFrame()
+    pipeline = tickets.sem_join(teams.sem_filter("The {team} is on call at night"), "...")
+    optimized = pipeline.optimize(
+        [MooseOptimizer(0.9, 0.9)], train_data={tickets: ticket_sample, teams: team_sample}
+    )
+
+A right input given as a DataFrame is its own calibration data.
+
+Unions
+------
+
+``LazyFrame.concat`` of several pipelines is tuned branch by branch, and the
+operators after it as usual.
+
+.. code-block:: python
+
+    urgent = LazyFrame.concat(
+        [
+            tickets.sem_filter("The {ticket} reports data loss"),
+            tickets.sem_filter("The {ticket} comes from an enterprise customer"),
+        ],
+        drop_duplicates=True,
+    )
+
+- By default ``concat`` keeps duplicates, and its result is as accurate as its
+  least accurate branch: every branch gets the same target.
+- ``drop_duplicates=True`` drops duplicate rows from the result. A correct row
+  found by two branches then counts once while their wrong rows still add up,
+  so the branches' bounds combine as ``1 / (1/b_1 + ... + 1/b_k - (k - 1))``.
+  The optimizer splits the allowed error between the branches where it saves
+  the most cost. This bound assumes that no branch returns the same row twice.
+- A column-wise ``concat`` (``axis=1``) is an operator the optimizer knows
+  nothing about.
 
 Early Exit
 ----------
@@ -188,9 +285,10 @@ The Report
 
 ``optimizer.report`` describes the chosen plan: the operators in execution
 order and, for each, its cost per input row, the share of rows it keeps, and
-for a cascade the proxy, the thresholds and the certified bounds. It also
-gives the expected cost per source row next to that of the written plan on the
-main LM.
+for a cascade the proxy, the thresholds and the certified bounds. For a join
+the cost and the share kept are per pair of input rows. The report also gives
+the expected cost of the plan next to that of the written plan on the main LM,
+both divided by the rows of the table the pipeline starts from.
 
 .. code-block:: text
 
@@ -223,3 +321,7 @@ accepted at ``score >= filter_pos_cascade_threshold``, rejected at
 ``score <= filter_neg_cascade_threshold`` and sent to the main LM otherwise.
 The default quantile calibration ranks scores within a batch, which would make
 thresholds learned on the sample meaningless on another table.
+
+A tuned join gets ``cascade_args`` with ``join_cascade_strategy="search_filter"``
+and the two join thresholds, applied to the embedding similarity of each pair
+in the same way.

@@ -2,22 +2,34 @@
 
 Every operator is profiled on the whole sample, not on the rows the operators before it keep, so
 the measurements do not depend on the order the solver later picks. A filter is evaluated but not
-applied; an operator that adds columns is applied, so later operators find their inputs.
+applied; an operator that adds columns is applied, so later operators find their inputs. A join is
+profiled on a uniform sample of the pairs of its two inputs' samples, and the operators after it
+on the pairs of that sample that match.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
 import lotus
 import lotus.nl_expression
-from lotus.ast.nodes import BaseNode, LoadSemIndexNode, PandasFilterNode, PandasOpNode, SemFilterNode, SemIndexNode
+from lotus.ast.nodes import (
+    BaseNode,
+    LoadSemIndexNode,
+    PandasFilterNode,
+    PandasOpNode,
+    SemFilterNode,
+    SemIndexNode,
+    SemJoinNode,
+)
 from lotus.early_exit.calibrate import calibrate_early_exit, with_answer_prefix
 from lotus.early_exit.filter import check_early_exit_settings
 from lotus.models.early_exit_lm import EarlyExitProxy
@@ -26,15 +38,21 @@ from lotus.templates import task_instructions
 from lotus.types import ReasoningStrategy
 
 from . import cost as costs
-from .plan import Kind, Stage
+from .plan import Chain, Kind, Stage, join_columns, real_column
 
 HELPER_LM = "helper_lm"
 EARLY_EXIT = "early_exit"
+#: A join's proxy: the similarity of the two columns' embeddings.
+EMBEDDING = "embedding"
+
+#: A join is profiled on at least this many pairs, when its samples have them.
+MIN_JOIN_PAIRS = 200
 
 
 @dataclass
 class ProxyProfile:
-    """One candidate proxy of a filter: its score for each sample row and what a call costs."""
+    """One candidate proxy of a filter or join: its score for each sample row (or pair) and what a
+    call costs. A join's proxy costs ``cost`` per row of either input."""
 
     name: str
     scores: list[float]
@@ -50,28 +68,36 @@ class ProxyProfile:
 
 @dataclass
 class StageProfile:
-    #: Cost of the operator per input row. For a filter, the cost of the oracle.
+    #: Cost of the operator per input row. For a filter, the cost of the oracle; for a join, the
+    #: cost of the oracle per pair.
     cost: float = 0.0
-    #: Share of input rows the operator keeps.
+    #: Rows out per row in. For a join, per pair of input rows.
     keep: float = 1.0
-    #: A filter's oracle answer for each sample row.
+    #: A filter's oracle answer for each sample row, or a join's for each sampled pair.
     labels: list[bool] | None = None
     proxies: list[ProxyProfile] = field(default_factory=list)
     writes: list[str] = field(default_factory=list)
     removes: list[str] = field(default_factory=list)
     note: str = ""
+    #: A join: the profile of its right input.
+    right: "Profile | None" = None
 
 
 @dataclass
 class Profile:
-    """What profiling learned. ``stages`` is aligned with the pipeline's operators."""
+    """What profiling learned about one LazyFrame. ``stages`` is aligned with its operators."""
 
     signatures: list[str]
     sample_size: int
-    table_size: int
+    #: Rows of the table the LazyFrame starts from, at execution.
+    table_size: float
     stages: list[StageProfile]
     #: Operators from this position on could not be profiled and stay as written.
     tail_start: int
+    #: Columns of the table the LazyFrame starts from.
+    columns: list[str] = field(default_factory=list)
+    #: The profiles of the LazyFrames it concatenates, if it starts from a union.
+    branches: list["Profile"] = field(default_factory=list)
 
     def save(self, path: str | Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -79,12 +105,43 @@ class Profile:
 
     @classmethod
     def load(cls, path: str | Path) -> "Profile":
-        data = json.loads(Path(path).read_text())
+        return cls._from_dict(json.loads(Path(path).read_text()))
+
+    @classmethod
+    def _from_dict(cls, data: dict[str, Any]) -> "Profile":
         stages = [
-            StageProfile(**{**stage, "proxies": [ProxyProfile(**proxy) for proxy in stage["proxies"]]})
-            for stage in data.pop("stages")
+            StageProfile(
+                **{
+                    **stage,
+                    "proxies": [ProxyProfile(**proxy) for proxy in stage["proxies"]],
+                    "right": cls._from_dict(stage["right"]) if stage.get("right") else None,
+                }
+            )
+            for stage in data["stages"]
         ]
-        return cls(stages=stages, **data)
+        branches = [cls._from_dict(branch) for branch in data.get("branches", [])]
+        return cls(**{**data, "stages": stages, "branches": branches})
+
+    def matches(self, chain: Chain) -> bool:
+        """Whether this is the profile of ``chain``."""
+        if self.signatures != [signature(stage.node) for stage in chain.stages]:
+            return False
+        if len(self.branches) != len(chain.branches):
+            return False
+        nested = list(zip(self.branches, chain.branches))
+        for result, stage in zip(self.stages, chain.stages):
+            if result.right is not None:
+                if stage.right is None:
+                    return False
+                nested.append((result.right, stage.right))
+        return all(profile.matches(inner) for profile, inner in nested)
+
+    def output_rows(self) -> float:
+        """Rows the profiled operators return at execution, all of them run by the oracle."""
+        rows = float(self.table_size)
+        for result in self.stages[: self.tail_start]:
+            rows *= result.keep * (result.right.output_rows() if result.right is not None else 1.0)
+        return rows
 
 
 def signature(node: BaseNode) -> str:
@@ -246,65 +303,244 @@ def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.Cost
     return result
 
 
-def profile_pipeline(
-    stages: list[Stage], sample: pd.DataFrame, table_size: int, cost_metric: costs.CostMetric
-) -> Profile:
-    """Profile ``stages`` on ``sample`` and record on each stage the columns it writes and removes."""
-    if lotus.settings.lm is None:
-        raise ValueError("MooseOptimizer needs an oracle: configure one with lotus.settings.configure(lm=...)")
-    rows = len(sample)
-    if rows == 0:
-        raise ValueError("train_data has no rows to profile on")
-    if isinstance(lotus.settings.helper_lm, EarlyExitProxy):
-        check_early_exit_settings()
+@dataclass
+class Sampling:
+    """Where profiling gets its data and how it prices it."""
 
-    frame = sample
-    profiles = [StageProfile() for _ in stages]
-    tail_start = len(stages)
-    with lotus.settings.context(enable_cache=False):
-        for position, stage in enumerate(stages):
-            node, result = stage.node, profiles[position]
-            if stage.kind == Kind.TERMINAL or (stage.kind == Kind.OPAQUE and not isinstance(node, PandasOpNode)):
-                tail_start = position
-                break
-            try:
-                if stage.kind == Kind.FILTER:
-                    assert isinstance(node, SemFilterNode)
-                    profiles[position] = _profile_filter(node, frame, cost_metric)
-                elif stage.kind == Kind.PANDAS_FILTER:
+    #: The calibration sample of a chain's table and the table's rows at execution.
+    table: Callable[[Chain], tuple[pd.DataFrame, float]]
+    #: Runs a LazyFrame that is used as written (a sem_sim_join's right input) on the training data.
+    resolve: Callable[[Any], Any]
+    cost_metric: costs.CostMetric
+    #: Share of a join's sample pairs the oracle labels.
+    join_sample_ratio: float = 0.05
+    seed: int = 42
+
+
+def _examples(node: SemJoinNode, left_col: str, right_col: str) -> dict[str, Any]:
+    """A join's few-shot examples, as ``DataFrame.sem_join`` prepares them."""
+    if node.examples is None:
+        return {}
+    reasoning = node.examples["Reasoning"].tolist() if node.strategy == ReasoningStrategy.COT else None
+    return {
+        "examples_multimodal_data": task_instructions.df2multimodal_info(node.examples, [left_col, right_col]),
+        "examples_answers": node.examples["Answer"].tolist(),
+        "cot_reasoning": reasoning,
+    }
+
+
+def _pair_scores(left: pd.Series, right: pd.Series) -> np.ndarray:
+    """The similarity of every pair, as the join cascade computes it when it runs."""
+    with tempfile.TemporaryDirectory() as index_dir:
+        indexed = right.to_frame().sem_index(right.name, index_dir)
+        out = left.to_frame().sem_sim_join(
+            indexed, left_on=left.name, right_on=right.name, K=len(right), keep_index=True
+        )
+    scores = np.full((len(left), len(right)), np.nan)
+    rows, cols = out["_left_id"].to_numpy(dtype=int), out["_right_id"].to_numpy(dtype=int)
+    scores[rows, cols] = np.clip(out["_scores"].to_numpy(dtype=float), 0.0, 1.0)
+    return scores
+
+
+def _profile_sem_join(
+    node: SemJoinNode, left: pd.DataFrame, right: pd.DataFrame, sampling: Sampling
+) -> tuple[StageProfile, pd.DataFrame]:
+    """Oracle answers and embedding similarities on a uniform sample of the pairs."""
+    metric, oracle = sampling.cost_metric, lotus.settings.lm
+    assert oracle is not None
+    left_on, right_on = join_columns(node.join_instruction, left.columns, right.columns)
+    left_values = left[real_column(left_on)].reset_index(drop=True).rename(left_on)
+    right_values = right[real_column(right_on)].reset_index(drop=True).rename(right_on)
+
+    pairs = len(left) * len(right)
+    count = min(pairs, max(MIN_JOIN_PAIRS, math.ceil(sampling.join_sample_ratio * pairs)))
+    chosen = np.sort(np.random.default_rng(sampling.seed).choice(pairs, size=count, replace=False))
+    left_rows, right_rows = chosen // len(right), chosen % len(right)
+    left_docs = task_instructions.df2multimodal_info(left_values.to_frame(), [left_on])
+    right_docs = task_instructions.df2multimodal_info(right_values.to_frame(), [right_on])
+    docs = [
+        task_instructions.merge_multimodal_info([left_docs[i]], [right_docs[j]])[0]
+        for i, j in zip(left_rows, right_rows)
+    ]
+    output, oracle_cost = costs.measure(
+        metric,
+        node,
+        "lm",
+        oracle,
+        count,
+        lambda: sem_filter(
+            docs,
+            oracle,
+            node.join_instruction,
+            default=node.default,
+            strategy=node.strategy,
+            progress_bar_desc="Profiling join",
+            **_examples(node, real_column(left_on), real_column(right_on)),
+        ),
+    )
+    labels = [bool(x) for x in output.outputs]
+    result = StageProfile(cost=oracle_cost, keep=float(np.mean(labels)), labels=labels)
+
+    if lotus.settings.rm is None or lotus.settings.vs is None:
+        result.note = "no retrieval model and vector store are configured"
+    else:
+        scores, side_cost = costs.measure(
+            metric, node, "rm", None, len(left) + len(right), lambda: _pair_scores(left_values, right_values)
+        )
+        result.proxies.append(ProxyProfile(EMBEDDING, [float(x) for x in scores[left_rows, right_rows]], side_cost))
+
+    # The matching pairs, shaped as DataFrame.sem_join returns them.
+    shared = [col for col in left.columns if col in right.columns]
+    matched = np.asarray(labels, dtype=bool)
+    left_part = left.rename(columns={col: f"{col}:left" for col in shared}).iloc[left_rows[matched]]
+    right_part = right.rename(columns={col: f"{col}:right" for col in shared}).iloc[right_rows[matched]]
+    joined = pd.concat([left_part.reset_index(drop=True), right_part.reset_index(drop=True)], axis=1)
+    if node.return_explanations:
+        joined[f"explanation{node.suffix}"] = None
+    return result, joined
+
+
+def _profile_merge(stage: Stage, left: pd.DataFrame, right: pd.DataFrame) -> tuple[StageProfile, pd.DataFrame]:
+    """An exact join: free, and its share of matching pairs is that of the samples."""
+    joined = stage.node(left, lambda ref: right)
+    if not isinstance(joined, pd.DataFrame):
+        raise ValueError("the merge does not return a table")
+    return StageProfile(keep=len(joined) / (len(left) * len(right))), joined
+
+
+def _changed(frame: pd.DataFrame, out: pd.DataFrame) -> list[str]:
+    """Columns an operator adds, or overwrites with other values."""
+    return [str(c) for c in out.columns if c not in frame.columns or not out[c].equals(frame[c])]
+
+
+def _filter_frame(reads: frozenset[str], frame: pd.DataFrame, inputs: list[pd.DataFrame]) -> pd.DataFrame:
+    """The rows a filter written after a join is profiled on.
+
+    A join repeats the rows of its inputs, once per match. A filter is certified on distinct
+    rows, so it is profiled on the join input that has the columns it reads. Failing that, on
+    the joined rows that differ in those columns.
+    """
+    if not inputs or not reads:
+        return frame
+    for candidate in inputs:
+        if reads <= set(candidate.columns):
+            return candidate
+    if reads <= set(frame.columns):
+        try:
+            return frame.drop_duplicates(subset=sorted(reads))
+        except TypeError:  # unhashable values
+            pass
+    return frame
+
+
+def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFrame | None, list[pd.DataFrame]]:
+    """Profile a chain and the chains it reads from.
+
+    Records on each stage the columns it writes and removes. Returns the profile, the sample as
+    the chain's operators leave it (``None`` if some could not be profiled), and the samples its
+    joins read, smallest first.
+    """
+    stages, metric = chain.stages, sampling.cost_metric
+    branches = [profile_chain(branch, sampling)[:2] for branch in chain.branches]
+    inputs: list[pd.DataFrame] = []
+    profile = Profile(
+        signatures=[signature(stage.node) for stage in stages],
+        sample_size=0,
+        table_size=0.0,
+        stages=[StageProfile() for _ in stages],
+        tail_start=0,
+        branches=[branch for branch, _ in branches],
+    )
+    if chain.union is None:
+        frame, profile.table_size = sampling.table(chain)
+    elif any(branch_frame is None for _, branch_frame in branches):
+        return profile, None, inputs
+    else:
+        frame = chain.union.fn([branch_frame for _, branch_frame in branches], **(chain.union.kwargs or {}))
+        profile.table_size = sum(branch.output_rows() for branch, _ in branches)
+    profile.sample_size, profile.columns = len(frame), [str(col) for col in frame.columns]
+    most_rows = len(frame)
+    # Rows reaching each operator at execution if the plan ran as written.
+    expected = float(profile.table_size)
+
+    for position, stage in enumerate(stages):
+        node, result, rows = stage.node, profile.stages[position], len(frame)
+        if stage.kind == Kind.TERMINAL or (stage.kind == Kind.OPAQUE and not isinstance(node, PandasOpNode)):
+            return profile, None, inputs
+        try:
+            filter_frame = _filter_frame(stage.reads, frame, inputs)
+            if len(filter_frame if stage.kind == Kind.FILTER else frame) == 0:
+                raise ValueError("no sample row reaches it")
+            if stage.kind == Kind.FILTER:
+                assert isinstance(node, SemFilterNode)
+                result = _profile_filter(node, filter_frame, metric)
+            elif stage.kind == Kind.PANDAS_FILTER:
+                result.keep = len(node(frame)) / rows
+            elif stage.kind == Kind.WHOLE_TABLE:
+                if stage.out_rows is not None:
+                    result.keep = min(1.0, stage.out_rows / expected) if expected > 0 else 1.0
+                elif isinstance(node, PandasOpNode):
                     result.keep = len(node(frame)) / rows
-                elif stage.kind == Kind.WHOLE_TABLE:
-                    if isinstance(node, PandasOpNode) and stage.out_rows is None:
-                        result.keep = len(node(frame)) / rows
-                elif stage.kind in (Kind.ROW_LOCAL, Kind.OPAQUE):
-                    if not stage.runs_on_sample:
-                        # Indexing writes to the user's index directory, so it is not run here.
-                        if isinstance(node, SemIndexNode) and costs.is_declared(cost_metric):
-                            result.cost = costs.declared(cost_metric, node, "rm")
-                        continue
-                    out, result.cost = costs.measure(
-                        cost_metric, node, _role(node), lotus.settings.lm, rows, lambda: node(frame)
-                    )
-                    if not _same_rows(out, frame):
-                        raise ValueError("the operator does not return the rows it was given")
-                    result.writes = [str(c) for c in out.columns if c not in frame.columns]
-                    result.removes = [str(c) for c in frame.columns if c not in out.columns]
-                    frame = out
-            except Exception as error:
-                lotus.logger.warning(
-                    f"MooseOptimizer: could not profile {node.signature()} ({error}); "
-                    "it and the operators after it stay as written."
+            elif stage.kind == Kind.JOIN:
+                assert stage.right is not None
+                right, right_frame, right_inputs = profile_chain(stage.right, sampling)
+                if right_frame is None or len(right_frame) == 0:
+                    raise ValueError("its right input could not be profiled")
+                if isinstance(node, SemJoinNode):
+                    result, joined = _profile_sem_join(node, frame, right_frame, sampling)
+                else:
+                    result, joined = _profile_merge(stage, frame, right_frame)
+                result.right = right
+                given = set(frame.columns) | set(right_frame.columns)
+                result.writes = [str(c) for c in joined.columns if c not in given]
+                result.removes = [str(c) for c in given if c not in joined.columns]
+                inputs += right_inputs + [frame, right_frame]
+                frame = joined
+                expected *= right.output_rows()
+            elif stage.kind == Kind.EXPAND:
+                out, result.cost = costs.measure(metric, node, "rm", None, rows, lambda: node(frame, sampling.resolve))
+                result.keep = len(out) / rows
+                result.writes = [str(c) for c in out.columns if c not in frame.columns]
+                result.removes = [str(c) for c in frame.columns if c not in out.columns]
+                inputs.append(frame)
+                frame = out
+            elif stage.runs_on_sample:
+                out, result.cost = costs.measure(
+                    metric, node, _role(node), lotus.settings.lm, rows, lambda: node(frame)
                 )
-                tail_start = position
-                break
-            stage.writes |= set(profiles[position].writes)
-            stage.removes |= set(profiles[position].removes)
-
-    return Profile([signature(s.node) for s in stages], rows, table_size, profiles, tail_start)
-
-
-def apply_columns(stages: list[Stage], profile: Profile) -> None:
-    """Copy the columns recorded in a reloaded profile onto freshly built stages."""
-    for stage, result in zip(stages, profile.stages):
+                if not _same_rows(out, frame):
+                    raise ValueError("the operator does not return the rows it was given")
+                result.writes = _changed(frame, out)
+                result.removes = [str(c) for c in frame.columns if c not in out.columns]
+                frame = out
+            elif isinstance(node, SemIndexNode) and costs.is_declared(metric):
+                # Indexing writes to the user's index directory, so it is not run here.
+                result.cost = costs.declared(metric, node, "rm")
+        except Exception as error:
+            lotus.logger.warning(
+                f"MooseOptimizer: could not profile {node.signature()} ({error}); "
+                "it and the operators after it stay as written."
+            )
+            return profile, None, inputs
+        if len(frame) > most_rows:
+            frame = frame.sample(n=most_rows, random_state=sampling.seed)
+        expected *= result.keep
+        profile.stages[position] = result
+        profile.tail_start = position + 1
         stage.writes |= set(result.writes)
         stage.removes |= set(result.removes)
+
+    return profile, frame, inputs
+
+
+def profile_pipeline(chain: Chain, sampling: Sampling) -> Profile:
+    """Profile a whole pipeline on its calibration samples."""
+    if lotus.settings.lm is None:
+        raise ValueError("MooseOptimizer needs an oracle: configure one with lotus.settings.configure(lm=...)")
+    if isinstance(lotus.settings.helper_lm, EarlyExitProxy):
+        check_early_exit_settings()
+    with lotus.settings.context(enable_cache=False):
+        profile = profile_chain(chain, sampling)[0]
+    if profile.sample_size == 0 and chain.union is None:
+        raise ValueError("train_data has no rows to profile on")
+    return profile

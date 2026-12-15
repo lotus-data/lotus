@@ -106,7 +106,8 @@ class SemSimJoinDataframe:
             )
 
         # load query embeddings from index if they exist
-        if left_on in self._obj.attrs.get("index_dirs", []):
+        # A frame returned by sem_filter or sem_search carries index_dirs=None when it has no index.
+        if left_on in (self._obj.attrs.get("index_dirs") or {}):
             query_index_dir = self._obj.attrs["index_dirs"][left_on]
             if vs.index_dir != query_index_dir:
                 vs.load_index(query_index_dir)

@@ -33,6 +33,8 @@ def declared(metric: CostMetric, node: BaseNode, role: str | None) -> float:
         return float(metric(node, role))
     assert not isinstance(metric, str)
     if role not in metric:
+        if role == "rm":
+            return 0.0  # embeddings are taken as free unless a cost is declared for them
         raise ValueError(f"cost_metric declares no cost for {role!r}")
     return float(metric[role])
 
@@ -44,8 +46,8 @@ def measure(
     if is_declared(metric):
         return run(), declared(metric, node, role)
     if metric == "dollars":
-        if role is None:
-            return run(), 0.0
+        if role is None or role == "rm":
+            return run(), 0.0  # embedding calls report no price
         before = model.stats.physical_usage.total_cost
         result = run()
         spent = model.stats.physical_usage.total_cost - before

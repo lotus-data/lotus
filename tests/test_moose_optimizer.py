@@ -9,16 +9,20 @@ import re
 from typing import Any, Callable
 from unittest.mock import patch
 
+import faiss
+import numpy as np
 import pandas as pd
 import pytest
 from litellm import ModelResponse
 
 import lotus
 from lotus.ast import LazyFrame
-from lotus.ast.nodes import SemFilterNode
+from lotus.ast.nodes import SemFilterNode, SemJoinNode
 from lotus.ast.optimizer import MooseOptimizer
-from lotus.models import LM
+from lotus.ast.optimizer.moose import accuracy
+from lotus.models import LM, RM
 from lotus.types import CascadeArgs, ProxyModel
+from lotus.vector_store import FaissVS
 
 ORACLE, HELPER = "gpt-4o", "gpt-4o-mini"
 
@@ -195,3 +199,114 @@ def test_moose_reuses_a_saved_profile(table, tmp_path):
     tuned = lf.optimize([looser])
     assert completion.call_count == 0
     assert all(args is not None for args in _cascades(tuned))
+
+
+def test_moose_union_bounds(table):
+    df, _ = table
+    base = LazyFrame()
+    for drop_duplicates in (False, True):
+        lf = LazyFrame.concat([base.sem_filter(ABOUT_A), base.sem_filter(ABOUT_B)], drop_duplicates=drop_duplicates)
+        optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9, cost_metric=COSTS)
+        tuned = lf.optimize([optimizer], train_data=df)
+
+        # Each branch is tuned on its own. A union that keeps duplicates is as accurate as its
+        # weakest branch; one that removes them is bounded by the branches' error odds added up.
+        branches = [(op.precision, op.recall) for op in optimizer.report.operators]
+        assert all(op.proxy == "helper_lm" for op in optimizer.report.operators)
+        expected = accuracy.union(branches, drop_duplicates)
+        assert (optimizer.report.precision, optimizer.report.recall) == pytest.approx(expected)
+        assert expected[0] >= 0.9 and (expected[0] < min(p for p, _ in branches)) == drop_duplicates
+        assert sorted(tuned.execute(df)["text"]) == sorted(lf.execute(df)["text"])
+
+
+################################################################################
+# Joins
+################################################################################
+
+MATCHES, SENIOR, PAPER_ABOUT_A = (
+    "{paper} matches the expertise of {reviewer}",
+    "{reviewer} is senior",
+    "{paper} is about A",
+)
+
+
+class TopicRM(RM):
+    """Embeds a text as the unit vector of its topic: similarity 1 within a topic, 0 across."""
+
+    def _embed(self, docs):
+        vectors = np.zeros((len(docs), 8), dtype=np.float32)
+        for row, doc in enumerate(docs):
+            vectors[row, int(re.search(r"topic=(\d)", str(doc)).group(1))] = 1.0  # type: ignore[union-attr]
+        return vectors
+
+
+def _pair_truth(prompt: str) -> bool:
+    if "matches the expertise" in prompt:
+        left, right = re.findall(r"topic=(\d)", prompt)
+        return left == right
+    return ("senior=1" if "is senior" in prompt else "a=1") in prompt
+
+
+@pytest.fixture
+def tables(models, tmp_path, monkeypatch):
+    """Papers and reviewers that match when they share one of five topics."""
+    monkeypatch.chdir(tmp_path)  # a join cascade writes its index to the working directory
+    faiss.omp_set_num_threads(1)
+    lotus.settings.configure(rm=TopicRM(), vs=FaissVS())
+    papers = pd.DataFrame({"paper": [f"paper-{i:03d} topic={i % 5} a={int(i % 2 == 0)}" for i in range(200)]})
+    reviewers = pd.DataFrame(
+        {"reviewer": [f"reviewer-{i:02d} topic={i % 5} senior={int(i % 3 == 0)}" for i in range(30)]}
+    )
+    helper = lambda prompt: 0.97 if _pair_truth(prompt) else 0.03  # noqa: E731
+    with patch("lotus.models.lm.batch_completion", side_effect=fake_completion(_pair_truth, helper)):
+        yield papers, reviewers
+    lotus.settings.configure(rm=None, vs=None)
+
+
+def _rows(df: pd.DataFrame) -> list[tuple]:
+    return sorted(map(tuple, df[sorted(df.columns)].values.tolist()))
+
+
+def test_join_cascade_on_filtered_and_repeated_rows(tables):
+    papers, reviewers = tables
+    # The left rows come out of a filter and repeat their text; the right rows keep the labels
+    # of the table they were filtered from.
+    left = pd.concat([papers.head(6)] * 2, ignore_index=True).sem_filter(PAPER_ABOUT_A)
+    right = reviewers[reviewers.index % 2 == 1]
+    args = CascadeArgs(
+        join_cascade_strategy="search_filter",
+        join_cascade_pos_threshold=math.inf,
+        join_cascade_neg_threshold=0.5,
+        min_join_cascade_size=0,
+    )
+    assert _rows(left.sem_join(right, MATCHES, cascade_args=args)) == _rows(left.sem_join(right, MATCHES))
+
+
+def test_moose_moves_filters_across_a_join_and_tunes_it(tables):
+    papers, reviewers = tables
+    lf = LazyFrame().sem_join(reviewers, MATCHES).sem_filter(SENIOR).sem_filter(PAPER_ABOUT_A)
+    optimizer = MooseOptimizer(0.9, 0.9, cost_metric={**COSTS, "rm": 0.001}, join_sample_ratio=0.5)
+    tuned = lf.optimize([optimizer], train_data=papers)
+
+    # Each filter runs on its own table before the join: one in the pipeline, the other in the
+    # join's right input. The join compares embeddings and asks the oracle about the rest.
+    assert _order(tuned) == [f"sem_filter({PAPER_ABOUT_A!r})", lf._nodes[1].signature()]
+    join = tuned._nodes[-1]
+    assert isinstance(join, SemJoinNode) and _order(join.right_lf) == [f"sem_filter({SENIOR!r})"]
+    assert join.cascade_args.join_cascade_strategy == "search_filter"
+    assert optimizer.report.precision >= 0.9 and optimizer.report.recall >= 0.9
+    assert optimizer.report.expected_cost < optimizer.report.oracle_cost / 10
+    assert _rows(tuned.execute(papers)) == _rows(lf.execute(papers))
+
+
+def test_moose_moves_a_filter_before_a_similarity_join(tables):
+    papers, reviewers = tables
+    indexed = reviewers.sem_index("reviewer", "reviewer_index")
+    lf = LazyFrame().sem_sim_join(indexed, left_on="paper", right_on="reviewer", K=2).sem_filter(PAPER_ABOUT_A)
+    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
+
+    # Each paper gets its two nearest reviewers whichever papers are left, so the filter runs
+    # first, on a paper once instead of once per reviewer.
+    assert [s.split("(")[0] for s in _order(tuned)] == ["sem_filter", "sem_sim_join"]
+    assert _cascades(tuned)[0] is not None
+    assert _rows(tuned.execute(papers)) == _rows(lf.execute(papers))

@@ -24,6 +24,9 @@ from lotus.early_exit.head import (
 from lotus.models import LM, EarlyExitLM, EarlyExitProxy
 from lotus.types import CascadeArgs, ProxyModel
 
+# The toy model needs one thread, and on macOS a threaded PyTorch crashes after FAISS has run.
+torch.set_num_threads(1)
+
 pytest.importorskip("flask")
 
 BYTE_OFFSET = 8
