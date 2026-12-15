@@ -1,0 +1,247 @@
+"""Early-exit engine and server on a toy model: a random 4-layer Qwen3 with a byte-level tokenizer, on the CPU."""
+
+import pytest
+import torch
+
+from lotus.early_exit.adapters import Qwen3TextAdapter
+from lotus.early_exit.engine import EarlyExitEngine, UnknownIdError
+from lotus.early_exit.head import (
+    EarlyExitHead,
+    HeadConfig,
+    SavedHead,
+    head_from_bytes,
+    load_head,
+    roc_auc,
+    train_head,
+)
+
+pytest.importorskip("flask")
+
+BYTE_OFFSET = 8
+HIDDEN_SIZE = 32
+NUM_LAYERS = 4
+# One-byte answers are single tokens for the toy tokenizer; the random model answers "A" on half of TEXTS.
+ANSWER_TOKENS = ["A", "C"]
+TEXTS = [f"row {i} " + "word " * (i % 7) for i in range(40)]
+FAST_HEAD = {"layer1": [16], "layer2": [32], "epochs": 20}
+
+
+class ToyTokenizer:
+    """Byte-level tokenizer with a Qwen-shaped chat template; the token id of byte ``b`` is ``b + 8``."""
+
+    pad_token_id = 0
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False):
+        assert not tokenize and add_generation_prompt and not enable_thinking
+        turns = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+        return turns + "<|im_start|>assistant\n"
+
+    def encode(self, text, add_special_tokens=False):
+        return [byte + BYTE_OFFSET for byte in text.encode("utf-8")]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return bytes(i - BYTE_OFFSET for i in ids if i >= BYTE_OFFSET).decode("utf-8", errors="replace")
+
+
+class ToyAdapter(Qwen3TextAdapter):
+    def load(self, device="cpu", dtype=None):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+
+        torch.manual_seed(0)
+        config = Qwen3Config(
+            vocab_size=256 + BYTE_OFFSET,
+            hidden_size=HIDDEN_SIZE,
+            intermediate_size=64,
+            num_hidden_layers=NUM_LAYERS,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            max_position_embeddings=512,
+            pad_token_id=0,
+            initializer_range=0.5,  # large enough that every layer changes the answer
+        )
+        self.model = Qwen3ForCausalLM(config).to(device).eval()
+        self.tokenizer = ToyTokenizer()
+
+
+@pytest.fixture(scope="module")
+def adapter():
+    adapter = ToyAdapter("toy/qwen3")
+    adapter.load()
+    return adapter
+
+
+def chats(texts):
+    return [[{"role": "system", "content": "Decide."}, {"role": "user", "content": text}] for text in texts]
+
+
+def first_feature_head():
+    """A hand-made head whose logit is the first feature: ``relu(x0) - relu(-x0)``."""
+    head = EarlyExitHead(HIDDEN_SIZE, (2, 2))
+    with torch.no_grad():
+        for parameter in head.parameters():
+            parameter.zero_()
+        head.net[0].weight[0, 0], head.net[0].weight[1, 0] = 1.0, -1.0
+        head.net[2].weight[0, 0], head.net[2].weight[1, 1] = 1.0, 1.0
+        head.net[4].weight[0, 0], head.net[4].weight[0, 1] = 1.0, -1.0
+    return SavedHead(head, HeadConfig(), val_auc=1.0, passed=True)
+
+
+def test_exit_then_continue_matches_full_forward(adapter):
+    messages = chats(TEXTS[:10])  # seven different prompt lengths
+    full = EarlyExitEngine(adapter, batch_size=16).capture(messages, [2], ANSWER_TOKENS)
+    engine = EarlyExitEngine(adapter, batch_size=3)  # other batches, so other padding, than the full forward
+
+    for layer in range(1, NUM_LAYERS):
+        head_id = engine.load_head(layer, first_feature_head().to_bytes())
+        out = engine.exit(messages, layer, head_id, pos_threshold=2.0, neg_threshold=-1.0, answer_tokens=ANSWER_TOKENS)
+
+        assert out["exited"] == [False] * 10
+        assert out["log_odds"] == pytest.approx(full["log_odds"], abs=1e-4)
+        assert out["decisions"] == [value > 0 for value in full["log_odds"]]
+
+
+def test_confident_rows_stop_at_exit_layer(adapter):
+    messages, layer = chats(TEXTS[:10]), 2
+    engine = EarlyExitEngine(adapter, batch_size=3)
+    full = engine.capture(messages, [layer], ANSWER_TOKENS)
+    head_id = engine.load_head(layer, first_feature_head().to_bytes())
+
+    # The head's score is sigmoid(x0) of the last token after `layer` layers; compute it without the engine.
+    expected = []
+    for chat in messages:
+        ids = torch.tensor([adapter.tokenizer.encode(adapter.apply_chat_template(chat))])
+        with torch.no_grad():
+            hidden_states = adapter.model(input_ids=ids, output_hidden_states=True).hidden_states
+        expected.append(torch.sigmoid(hidden_states[layer][0, -1, 0]).item())
+    scores = engine.exit(messages, layer, head_id, 2.0, -1.0, ANSWER_TOKENS)["scores"]
+    assert scores == pytest.approx(expected, abs=1e-5)
+    assert len(set(scores)) == 10
+
+    # Thresholds equal to two of the scores: three rows at or above, three at or below, four between.
+    ranked = sorted(scores)
+    pos_threshold, neg_threshold = ranked[-3], ranked[2]
+    batches = {0: [], NUM_LAYERS - 1: []}  # rows in every call of the first and the last layer
+    handles = [
+        adapter.decoder.layers[index].register_forward_hook(
+            lambda _module, args, _output, index=index: batches[index].append(len(args[0]))
+        )
+        for index in batches
+    ]
+    out = engine.exit(messages, layer, head_id, pos_threshold, neg_threshold, ANSWER_TOKENS)
+    for handle in handles:
+        handle.remove()
+
+    assert out["scores"] == scores
+    at_pos, at_neg = scores.index(pos_threshold), scores.index(neg_threshold)
+    assert (out["exited"][at_pos], out["decisions"][at_pos]) == (True, True)
+    assert (out["exited"][at_neg], out["decisions"][at_neg]) == (True, False)
+    for i, score in enumerate(scores):
+        if score >= pos_threshold or score <= neg_threshold:
+            assert out["exited"][i] and out["log_odds"][i] is None
+            assert out["decisions"][i] is (score >= pos_threshold)
+        else:
+            assert not out["exited"][i]
+            assert out["log_odds"][i] == pytest.approx(full["log_odds"][i], abs=1e-4)
+            assert out["decisions"][i] is (full["log_odds"][i] > 0)
+    assert (out["num_exited"], out["num_continued"]) == (6, 4)
+    # Only the four continued rows reach the last layer, re-batched to the batch size.
+    assert batches == {0: [3, 3, 3, 1], NUM_LAYERS - 1: [3, 1]}
+
+
+def test_train_heads_passes_gate_and_survives_save_load(adapter, tmp_path):
+    features = torch.randn(200, 16, generator=torch.Generator().manual_seed(0))
+    labels = (features[:, 0] > 0).float()
+
+    trained = train_head(features, labels)
+    assert trained.passed and trained.val_auc > 0.85
+    assert trained.scores.shape == (200,) and 0.0 <= trained.scores.min() and trained.scores.max() <= 1.0
+    assert trained.held_out.all()
+
+    trained.save(tmp_path / "head.pt")
+    loaded = load_head(tmp_path / "head.pt")
+    assert (loaded.config, loaded.val_auc, loaded.passed) == (trained.config, trained.val_auc, True)
+    with torch.no_grad():
+        assert torch.equal(loaded.head.predict_proba(features), trained.head.predict_proba(features))
+
+    final = train_head(features, labels, HeadConfig(layer1=(16,), layer2=(32,), head_scores="final"))
+    assert final.passed and int(final.held_out.sum()) == 40  # the 20% validation split
+
+    # End to end through the engine. With head_scores="final" the scores come from the returned head itself,
+    # so exit must reproduce them: the captured features are the ones the head sees at exit.
+    engine = EarlyExitEngine(adapter, batch_size=8)
+    messages = chats(TEXTS)
+    capture = engine.capture(messages, [1, 2], ANSWER_TOKENS)
+    assert len({value > 0 for value in capture["log_odds"]}) == 2  # the toy model gives both answers
+    config = {**FAST_HEAD, "head_scores": "final", "min_val_auc": 0.0}
+    heads = engine.train_heads(capture["capture_id"], [1, 2], config)["heads"]
+    assert [head["layer"] for head in heads] == [1, 2]
+    for head in heads:
+        assert isinstance(head["val_auc"], float) and head["passed"] is True
+        assert len(head["scores"]) == len(head["held_out"]) == len(TEXTS)
+        assert all(0.0 <= score <= 1.0 for score in head["scores"])
+        assert 0 < sum(head["held_out"]) < len(TEXTS)
+        assert head_from_bytes(head["head_bytes"]).head.input_dim == HIDDEN_SIZE
+        assert engine.load_head(head["layer"], head["head_bytes"]) == head["head_id"]
+        out = engine.exit(messages, head["layer"], head["head_id"], 2.0, -1.0, ANSWER_TOKENS)
+        assert out["scores"] == pytest.approx(head["scores"], abs=1e-5)
+        # A high score means the oracle answers positive.
+        assert roc_auc([value > 0 for value in capture["log_odds"]], head["scores"]) > 0.7
+    with pytest.raises(UnknownIdError):
+        engine.train_heads(capture["capture_id"], [1])  # the capture was freed
+
+
+def test_http_round_trip(adapter):
+    from lotus.early_exit.server import create_app
+
+    client = create_app(EarlyExitEngine(adapter, batch_size=4)).test_client()
+    messages = chats(TEXTS[:12])
+
+    status = client.get("/status").get_json()
+    assert (status["model"], status["num_layers"], status["hidden_size"]) == ("toy/qwen3", NUM_LAYERS, HIDDEN_SIZE)
+    assert (status["batch_size"], status["device"], status["continuation_cost"]) == (4, "cpu", None)
+
+    answer_ids = [client.post("/tokenize", json={"text": token}).get_json()["tokens"] for token in ANSWER_TOKENS]
+    assert answer_ids == [[ord("A") + BYTE_OFFSET], [ord("C") + BYTE_OFFSET]]
+
+    capture = client.post("/capture", json={"messages": messages, "layers": [2], "answer_tokens": ANSWER_TOKENS})
+    capture = capture.get_json()
+    assert len(capture["log_odds"]) == 12 and capture["layers"] == [2]
+    assert 0.0 < capture["layer_seconds"][0] < capture["full_seconds"]
+    assert set(client.get("/status").get_json()["continuation_cost"]) == {"a", "b"}
+
+    # Asking for the whole vocabulary lets the first token's log-odds be rebuilt as a client would.
+    request = {"messages": messages, "max_new_tokens": 3, "top_logprobs": 256 + BYTE_OFFSET}
+    rows = client.post("/generate", json=request).get_json()["rows"]
+    assert len(rows) == 12
+    for chat, row, log_odds in zip(messages, rows, capture["log_odds"]):
+        ids = torch.tensor([adapter.tokenizer.encode(adapter.apply_chat_template(chat))])
+        greedy = adapter.model.generate(ids, max_new_tokens=3, do_sample=False, pad_token_id=0)
+        assert row["text"] == adapter.tokenizer.decode(greedy[0, ids.shape[1] :].tolist())
+        assert row["prompt_tokens"] == ids.shape[1] and row["completion_tokens"] == len(row["logprobs"]) == 3
+        assert row["seconds"] > 0.0
+        first = row["logprobs"][0]
+        assert (first["token"], first["logprob"]) == (
+            first["top_logprobs"][0]["token"],
+            first["top_logprobs"][0]["logprob"],
+        )
+        top = {entry["token"]: entry["logprob"] for entry in first["top_logprobs"]}
+        assert top["A"] - top["C"] == pytest.approx(log_odds, abs=1e-4)
+
+    request = {"capture_id": capture["capture_id"], "layers": [2], "head_config": FAST_HEAD}
+    (head,) = client.post("/train_heads", json=request).get_json()["heads"]
+    assert head["layer"] == 2 and len(head["scores"]) == 12
+    upload = client.post("/load_head", json={"layer": 2, "head_bytes": head["head_bytes"]})
+    assert upload.get_json() == {"head_id": head["head_id"]}
+
+    request = {"messages": messages, "layer": 2, "head_id": head["head_id"], "answer_tokens": ANSWER_TOKENS}
+    out = client.post("/exit", json={**request, "pos_threshold": None, "neg_threshold": None}).get_json()
+    assert out["num_continued"] == 12 and out["log_odds"] == pytest.approx(capture["log_odds"], abs=1e-4)
+    out = client.post("/exit", json={**request, "pos_threshold": 0.0, "neg_threshold": -1.0}).get_json()
+    assert out["num_exited"] == 12 and out["decisions"] == [True] * 12 and out["log_odds"] == [None] * 12
+
+    unknown = client.post("/exit", json={**request, "head_id": "0", "pos_threshold": 1.0, "neg_threshold": 0.0})
+    assert unknown.status_code == 404 and "head_id" in unknown.get_json()["error"]
+    image = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}]}]
+    rejected = client.post("/capture", json={"messages": [image], "layers": [2], "answer_tokens": ANSWER_TOKENS})
+    assert rejected.status_code == 400 and "images" in rejected.get_json()["error"]
