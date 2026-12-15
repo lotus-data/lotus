@@ -299,6 +299,16 @@ def test_moose_moves_filters_across_a_join_and_tunes_it(tables):
     assert _rows(tuned.execute(papers)) == _rows(lf.execute(papers))
 
 
+def test_moose_keeps_the_written_column_order(tables):
+    papers, reviewers = tables
+    lf = LazyFrame().sem_join(reviewers, MATCHES).sem_map("Summarize {paper}")
+    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
+
+    # The map runs once per paper, before the join, and its column still comes last.
+    assert [s.split("(")[0] for s in _order(tuned)] == ["sem_map", "sem_join", "column_order"]
+    assert list(tuned.execute(papers).columns) == list(lf.execute(papers).columns) == ["paper", "reviewer", "_map"]
+
+
 def test_moose_moves_a_filter_before_a_similarity_join(tables):
     papers, reviewers = tables
     indexed = reviewers.sem_index("reviewer", "reviewer_index")

@@ -211,6 +211,8 @@ another LazyFrame with operators and joins of its own.
 - Before a ``head`` or ``tail`` every join stays where it was written and on
   the main LM, because a join's row order depends on the plan.
 - A pandas ``filter`` and a column selection do not cross joins.
+- The result has the columns of the written plan, in the same order. Its rows
+  may come in another order when joins were moved.
 
 Each source table needs calibration data. Pass ``train_data`` as a mapping
 from each source LazyFrame to its sample, exactly as for ``execute``:

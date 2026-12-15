@@ -17,7 +17,7 @@ from ..base import BaseOptimizer
 from . import accuracy
 from . import cost as costs
 from .groups import Groups, Step, solve_groups
-from .plan import Block, Chain, FrameNode, Kind, Stage, build_block, chain_of, dependencies
+from .plan import Block, Chain, ColumnOrderNode, FrameNode, Kind, Stage, build_block, chain_of, dependencies
 from .profile import (
     EARLY_EXIT,
     EMBEDDING,
@@ -650,7 +650,17 @@ class MooseOptimizer(BaseOptimizer):
                 frames[group[min(stage.tables)]].append(node)
         if list(frames) != [0]:
             raise RuntimeError("the plan does not end in one table")
-        return frames[0] + [stage.node for stage in block.tail]
+        nodes = frames[0]
+        # The columns come out in another order when the operators that add or remove columns,
+        # joins among them, run in another order.
+        shapes = {
+            position
+            for position, stage in enumerate(block.ops)
+            if stage.kind in (Kind.JOIN, Kind.EXPAND) or stage.writes or stage.removes
+        }
+        if block.columns and [p for p in solved.order if p in shapes] != sorted(shapes):
+            nodes.append(ColumnOrderNode(columns=block.columns))
+        return nodes + [stage.node for stage in block.tail]
 
     def _configured(
         self, stage: Stage, point: OperatingPoint, failure_probability: float, proxies: list[ProxyProfile]

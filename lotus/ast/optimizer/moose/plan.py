@@ -83,6 +83,25 @@ class FrameNode(ApplyFnNode):
         return f"DataFrame({len(self.args[0])} rows)"
 
 
+class ColumnOrderNode(BaseNode):
+    """Puts the columns in the order the written plan returns them, after operators were moved.
+
+    A column it does not list comes after those it lists.
+    """
+
+    columns: list[str]
+
+    def __call__(self, df: pd.DataFrame | None = None, resolver: Any = None, **context: Any) -> pd.DataFrame:
+        assert df is not None
+        if not df.columns.is_unique:
+            return df
+        listed = [col for col in self.columns if col in df.columns]
+        return df[listed + [col for col in df.columns if col not in listed]]
+
+    def signature(self) -> str:
+        return f"column_order({self.columns})"
+
+
 @dataclass
 class Stage:
     """One node of the pipeline, with what the optimizer needs to know about it."""
@@ -191,6 +210,8 @@ def classify(index: int, node: BaseNode) -> Stage:
     """The stage for one node. Anything not recognised is opaque: nothing moves across it."""
     if getattr(node, "return_stats", False):
         return Stage(index, node, Kind.OPAQUE)  # returns a (frame, stats) tuple
+    if isinstance(node, ColumnOrderNode):
+        return Stage(index, node, Kind.ROW_LOCAL, reads_all=True)
     if isinstance(node, SemFilterNode):
         reads = _instruction_cols(node.user_instruction)
         if node.cascade_args is not None and node.cascade_args.helper_filter_instruction:
@@ -390,6 +411,8 @@ class Block:
     ops: list[Stage] = field(default_factory=list)
     results: list[Any] = field(default_factory=list)
     tail: list[Stage] = field(default_factory=list)
+    #: The columns ``ops`` return as written, in order. Empty if not known.
+    columns: list[str] = field(default_factory=list)
 
 
 def _owners(owner: dict[str, frozenset[int]], cols: Iterable[str]) -> frozenset[int]:
@@ -447,7 +470,7 @@ def _add_chain(block: Block, chain: Chain, profile: Any) -> tuple[dict[str, froz
 
 def build_block(chain: Chain, profile: Any) -> Block:
     """The block of a profiled chain, with each operator's tables and written-before range set."""
-    block = Block(tail=chain.stages[profile.tail_start :])
+    block = Block(tail=chain.stages[profile.tail_start :], columns=list(profile.output_columns))
     _add_chain(block, chain, profile)
     # A join returns its pairs in an order that depends on where the other operators run, so
     # before a head or tail every join stays where it was written.

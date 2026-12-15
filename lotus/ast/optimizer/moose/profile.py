@@ -97,6 +97,8 @@ class Profile:
     tail_start: int
     #: Columns of the table the LazyFrame starts from.
     columns: list[str] = field(default_factory=list)
+    #: Columns after the last profiled operator, in the order the written plan returns them.
+    output_columns: list[str] = field(default_factory=list)
     #: The profiles of the LazyFrames it concatenates, if it starts from a union.
     branches: list["Profile"] = field(default_factory=list)
 
@@ -429,7 +431,7 @@ def _profile_sem_join(
     right_part = right.rename(columns={col: f"{col}:right" for col in shared}).iloc[right_rows[matched]]
     joined = pd.concat([left_part.reset_index(drop=True), right_part.reset_index(drop=True)], axis=1)
     if node.return_explanations:
-        joined[f"explanation{node.suffix}"] = None
+        joined.insert(len(left_part.columns), f"explanation{node.suffix}", None)
     return result, joined
 
 
@@ -492,6 +494,7 @@ def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFra
         frame = chain.union.fn([branch_frame for _, branch_frame in branches], **(chain.union.kwargs or {}))
         profile.table_size = sum(branch.output_rows() for branch, _ in branches)
     profile.sample_size, profile.columns = len(frame), [str(col) for col in frame.columns]
+    profile.output_columns = list(profile.columns)
     most_rows = len(frame)
     # Rows reaching each operator at execution if the plan ran as written.
     expected = float(profile.table_size)
@@ -560,6 +563,7 @@ def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFra
         expected *= result.keep
         profile.stages[position] = result
         profile.tail_start = position + 1
+        profile.output_columns = [str(col) for col in frame.columns]
         stage.writes |= set(result.writes)
         stage.removes |= set(result.removes)
 

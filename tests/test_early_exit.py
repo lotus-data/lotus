@@ -1,6 +1,7 @@
 """Early-exit engine and server on a toy model: a random 4-layer Qwen3 with a byte-level tokenizer, on the CPU."""
 
 import math
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +29,8 @@ from lotus.types import CascadeArgs, ProxyModel
 torch.set_num_threads(1)
 
 pytest.importorskip("flask")
+
+ENABLE_LOCAL_TESTS = os.getenv("ENABLE_LOCAL_TESTS", "false").lower() == "true"
 
 BYTE_OFFSET = 8
 HIDDEN_SIZE = 32
@@ -402,6 +405,57 @@ def test_early_exit_decides_join_pairs_and_moose_tunes_the_join(served, monkeypa
     reference = tuned.copy()
     reference._nodes[-1] = join.model_copy(update={"cascade_args": join.cascade_args.model_copy(update=never)})
     assert min(agreement(tuned.execute(left), reference.execute(left))) >= 0.6
+
+
+@pytest.mark.skipif(
+    not (ENABLE_LOCAL_TESTS and torch.cuda.is_available()),
+    reason="Skipping test because local tests are not enabled or there is no GPU",
+)
+def test_early_exit_filter_on_qwen3():
+    from lotus.early_exit.server import create_app
+
+    adapter = Qwen3TextAdapter(os.getenv("EARLY_EXIT_TEST_MODEL", "Qwen/Qwen3-8B"))
+    adapter.load("cuda")
+    app = create_app(EarlyExitEngine(adapter, batch_size=16))
+    lm = EarlyExitLM(
+        adapter.model_id, client=httpx.Client(transport=httpx.WSGITransport(app=app), base_url="http://qwen")
+    )
+    lotus.settings.configure(lm=lm, helper_lm=EarlyExitProxy(lm), enable_cache=False)
+
+    moods = {
+        "I loved": True,
+        "I really enjoyed": True,
+        "I was delighted by": True,
+        "I hated": False,
+        "I was disappointed by": False,
+        "I regret paying for": False,
+    }
+    things = ["the soup", "the hotel room", "the concert", "the new phone", "the train ride", "the museum tour"]
+    places = ["in Lisbon", "last winter", "on my birthday", "with my family"]
+    rows = [(f"{mood} {thing} {place}.", good) for mood, good in moods.items() for thing in things for place in places]
+    df = pd.DataFrame({"Text": [text for text, _ in rows]})
+    positive = {text for text, good in rows if good}
+    instruction = "{Text} is a positive sentiment"
+
+    args = CascadeArgs(
+        proxy_model=ProxyModel.EARLY_EXIT,
+        recall_target=0.9,
+        precision_target=0.9,
+        sampling_percentage=0.5,
+        cascade_IS_random_seed=0,
+    )
+    out, stats = df.sem_filter(instruction, cascade_args=args, return_stats=True)
+    kept = set(out["Text"])
+    assert len(kept & positive) / len(kept) >= 0.9 and len(kept & positive) / len(positive) >= 0.9
+    assert stats["filters_resolved_by_helper_model"] > 0, stats
+
+    # The answer read at the answer token is the one the model writes when it generates.
+    never = {"early_exit_layer": None, "early_exit_head": None}
+    never.update(filter_pos_cascade_threshold=math.inf, filter_neg_cascade_threshold=-math.inf)
+    read = set(df.sem_filter(instruction, cascade_args=args.model_copy(update=never))["Text"])
+    written = set(df.sem_filter(instruction)["Text"])
+    assert len(read ^ written) <= len(df) // 20
+    lotus.settings.configure(helper_lm=None)
 
 
 def test_early_exit_needs_the_served_model():
