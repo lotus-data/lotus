@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from lotus.ast.optimizer.moose import solver
+from lotus.ast.optimizer.moose import accuracy, solver
 
 C_PROXY, C_ORACLE = 0.15, 1.0
 
@@ -174,3 +174,23 @@ def test_allocation_matches_the_moose_reference(
     assert tuple(plan.plan[k].pi for k in menus) == pytest.approx(expected["pi"], rel=1e-9)
     assert tuple(plan.plan[k].rho for k in menus) == pytest.approx(expected["rho"], rel=1e-9)
     assert plan.cost == pytest.approx(expected["cost"], rel=1e-9)
+
+
+@pytest.mark.parametrize(
+    "derived, expected",
+    [
+        (accuracy.select((0.9, 0.8), (0.9, 0.5)), (0.81, 0.4)),
+        (accuracy.product((0.9, 0.8), (1.0, 0.5)), (0.9, 0.4)),
+        # A union that keeps duplicates is as good as its weakest branch.
+        (accuracy.union([(0.9, 0.8), (0.8, 1.0)]), (0.8, 0.8)),
+        # Removing duplicates: 1 / (1/0.9 + 1/0.8 - 1) and 1 / (1/0.8 + 1/1 - 1).
+        (accuracy.union([(0.9, 0.8), (0.8, 1.0)], drop_duplicates=True), (0.72 / 0.98, 0.8)),
+        (accuracy.union([accuracy.EXACT, accuracy.EXACT], drop_duplicates=True), (1.0, 1.0)),
+        (accuracy.sim_join((0.9, 0.8), accuracy.EXACT), (0.9, 0.8)),
+        (accuracy.sim_join((0.9, 0.8), (0.9, 1.0)), None),
+        (accuracy.exact_inputs_only([accuracy.EXACT]), (1.0, 1.0)),
+        (accuracy.exact_inputs_only([(0.9, 1.0)]), None),
+    ],
+)
+def test_composition_rules(derived, expected):
+    assert derived == pytest.approx(expected)
