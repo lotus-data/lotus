@@ -240,15 +240,17 @@ def _early_exit_result(
     output_tokens: tuple[str, str],
     metric: costs.CostMetric,
     proxy: EarlyExitProxy,
+    groups: list[list[int]] | None = None,
 ) -> StageProfile:
     """Labels from one full forward over the prompts, and one candidate proxy per exit layer.
 
     The oracle's answer is the model's choice between the two answer tokens, which is also how a
-    row that does not exit is decided.
+    row that does not exit is decided. Prompts that share an id in one of ``groups`` are held out
+    together when the heads are scored.
     """
     if metric == "dollars":
         raise ValueError("cost_metric='dollars' cannot price an early exit; use 'seconds' or a declared cost.")
-    calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, system_prompt), output_tokens)
+    calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, system_prompt), output_tokens, groups)
     declared = costs.declared(metric, node, "lm") if costs.is_declared(metric) else None
     result = StageProfile(
         cost=calibration.oracle_seconds if declared is None else declared,
@@ -357,10 +359,25 @@ def _pair_scores(left: pd.Series, right: pd.Series) -> np.ndarray:
     return scores
 
 
+def _runs_as_profiled(chain: Chain, stages: list[Stage]) -> bool:
+    """Whether the rows a chain has after ``stages`` are the ones it has there at execution.
+
+    True for a DataFrame written into the pipeline. A table from ``train_data`` stands in for
+    other rows, and a join pairs the table with rows that may be new.
+    """
+    return chain.frame is not None and not any(stage.kind in (Kind.JOIN, Kind.EXPAND) for stage in stages)
+
+
 def _profile_sem_join(
-    node: SemJoinNode, left: pd.DataFrame, right: pd.DataFrame, sampling: Sampling
+    node: SemJoinNode, left: pd.DataFrame, right: pd.DataFrame, sampling: Sampling, new_rows: tuple[bool, bool]
 ) -> tuple[StageProfile, pd.DataFrame]:
-    """Oracle answers and embedding similarities on a uniform sample of the pairs."""
+    """Oracle answers and embedding similarities on a uniform sample of the pairs.
+
+    ``new_rows`` says, for the left and the right input, whether the join will run on rows other
+    than the sample's. An exit head is then scored on each pair by a head trained on no pair of
+    that pair's row: a head that has seen a row in other pairs scores its pairs better than
+    those of a new row.
+    """
     metric, oracle = sampling.cost_metric, lotus.settings.lm
     assert oracle is not None
     left_on, right_on = join_columns(node.join_instruction, left.columns, right.columns)
@@ -393,7 +410,13 @@ def _profile_sem_join(
             )
             for doc in docs
         ]
-        result = _early_exit_result(node, prompts, None, answers, metric, helper)
+        # Rows with the same text make the same half of a prompt, so they are one group.
+        groups = [
+            pd.factorize(values.astype(str))[0][rows].tolist()
+            for values, rows, new in zip((left_values, right_values), (left_rows, right_rows), new_rows)
+            if new
+        ]
+        result = _early_exit_result(node, prompts, None, answers, metric, helper, groups)
     else:
         output, oracle_cost = costs.measure(
             metric,
@@ -523,7 +546,11 @@ def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFra
                 if right_frame is None or len(right_frame) == 0:
                     raise ValueError("its right input could not be profiled")
                 if isinstance(node, SemJoinNode):
-                    result, joined = _profile_sem_join(node, frame, right_frame, sampling)
+                    new_rows = (
+                        not _runs_as_profiled(chain, stages[:position]),
+                        not _runs_as_profiled(stage.right, stage.right.stages),
+                    )
+                    result, joined = _profile_sem_join(node, frame, right_frame, sampling, new_rows)
                 else:
                     result, joined = _profile_merge(stage, frame, right_frame)
                 result.right = right

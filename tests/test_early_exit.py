@@ -253,6 +253,24 @@ def test_train_heads_passes_gate_and_survives_save_load(adapter, tmp_path):
         engine.train_heads(capture["capture_id"], [1])  # the capture was freed
 
 
+def test_grouped_rows_are_held_out_together():
+    # Each group has its own feature vector and a random label, so a head can only learn the groups.
+    generator = torch.Generator().manual_seed(0)
+    groups = torch.arange(40).repeat_interleave(5)
+    features = torch.randn(40, 64, generator=generator)[groups] + 0.05 * torch.randn(200, 64, generator=generator)
+    labels = (torch.arange(40) % 2)[torch.randperm(40, generator=generator)][groups].float()
+    config = HeadConfig(layer1=(32,), layer2=(32,))
+
+    assert train_head(features, labels, config).val_auc > 0.9  # other rows of a row's group are in its fit
+    assert train_head(features, labels, config, groups=[groups.tolist()]).val_auc < 0.75
+
+    # Two groupings, as for a join's pairs: a row is scored without its left row and without its right row.
+    pairs = train_head(features, labels, config, groups=[groups.tolist(), (torch.arange(200) % 7).tolist()])
+    assert pairs.scores.shape == (200,) and pairs.held_out.all() and pairs.val_auc < 0.75
+    with pytest.raises(ValueError, match="one id per row"):
+        train_head(features, labels, config, groups=[[0, 1]])
+
+
 def test_http_round_trip(adapter):
     from lotus.early_exit.server import create_app
 

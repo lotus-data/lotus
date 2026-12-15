@@ -53,17 +53,25 @@ def with_answer_prefix(messages: Sequence[Chat], system_prompt: str | None) -> l
 
 
 def calibrate_early_exit(
-    proxy: "EarlyExitProxy", messages: Sequence[Chat], answer_tokens: Sequence[str]
+    proxy: "EarlyExitProxy",
+    messages: Sequence[Chat],
+    answer_tokens: Sequence[str],
+    groups: Sequence[Sequence[int]] | None = None,
 ) -> EarlyExitCalibration:
     """One full forward over the sample, then one head per candidate layer.
 
     The forward gives the model's own answer, which is the label, and the hidden states the
     heads train on. Each row is scored by a head that did not train on it.
+
+    ``groups`` holds one list of ids per grouping, an id per row. A row is then scored by a head
+    that trained on no row sharing one of its ids. A join's pairs need this when the join will
+    run on rows other than the sample's: a head that has seen a row in other pairs scores its
+    pairs better than those of a new row.
     """
     lm = proxy.lm
     layers = proxy.candidate_layers()
     capture = lm.capture(messages, layers, answer_tokens)
-    heads = lm.train_heads(capture["capture_id"], layers, proxy.head)
+    heads = lm.train_heads(capture["capture_id"], layers, proxy.head, groups)
     status = lm.status(refresh=True)
     depth, batch_size = int(status["num_layers"]), int(status["batch_size"])
     continuation = status["continuation_cost"] or {"a": 0.0, "b": capture["full_seconds"] / depth}

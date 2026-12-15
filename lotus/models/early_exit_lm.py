@@ -138,9 +138,21 @@ class EarlyExitLM(LM):
         body = {"messages": list(messages), "layers": list(layers), "answer_tokens": list(answer_tokens)}
         return self._post("/capture", body)
 
-    def train_heads(self, capture_id: str, layers: Sequence[int], config: HeadConfig) -> list[dict[str, Any]]:
-        """Train one exit head per layer on a capture. Each result carries its head file as bytes."""
-        body = {"capture_id": capture_id, "layers": list(layers), "head_config": asdict(config)}
+    def train_heads(
+        self,
+        capture_id: str,
+        layers: Sequence[int],
+        config: HeadConfig,
+        groups: Sequence[Sequence[int]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Train one exit head per layer on a capture. Each result carries its head file as bytes.
+
+        ``groups`` holds one list of ids per grouping, an id per captured row: rows that share an
+        id are held out together.
+        """
+        body: dict[str, Any] = {"capture_id": capture_id, "layers": list(layers), "head_config": asdict(config)}
+        if groups is not None:
+            body["groups"] = [[int(i) for i in ids] for ids in groups]
         heads = self._post("/train_heads", body)["heads"]
         for head in heads:
             head["head_bytes"] = base64.b64decode(head["head_bytes"])

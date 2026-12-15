@@ -275,6 +275,12 @@ from the main model:
   candidate layer.
 - Every candidate layer is a separate proxy in the search, so each filter and
   join gets its own exit layer and thresholds.
+- A join's head is scored on each sampled pair by a head that trained on no
+  pair with the same left row or the same right row, because the join will run
+  on rows the sample does not hold and a head does better on pairs of rows it
+  has seen. A table given as a DataFrame in the pipeline (``sem_join(df, ...)``)
+  is the table the join runs on, so its rows are not held out. The bound
+  itself still counts the sampled pairs as independent.
 - With ``rm`` and ``vs`` set, a join can use either proxy: an exit layer on
   every pair, or the embeddings, with the full model on the pairs they leave
   open. Embeddings cost per row and an exit per pair; the search takes the

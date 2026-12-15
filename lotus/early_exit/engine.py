@@ -230,11 +230,17 @@ class EarlyExitEngine:
 
     @_serialized
     def train_heads(
-        self, capture_id: str, layers: Sequence[int], head_config: dict[str, Any] | None = None
+        self,
+        capture_id: str,
+        layers: Sequence[int],
+        head_config: dict[str, Any] | None = None,
+        groups: Sequence[Sequence[int]] | None = None,
     ) -> dict[str, Any]:
         """Train one head per layer on a capture, with label ``log-odds > 0``; the capture is freed afterwards.
 
-        Every head is registered as if uploaded with ``load_head``.
+        ``groups`` holds one list of ids per grouping, an id per captured row: rows that share an
+        id are held out together (see ``train_head``). Every head is registered as if uploaded
+        with ``load_head``.
         """
         try:
             config = HeadConfig(**(head_config or {}))
@@ -246,9 +252,11 @@ class EarlyExitEngine:
         if not isinstance(layers, (list, tuple)) or not layers or any(layer not in features for layer in layers):
             raise ValueError(f"layers must be a non-empty subset of the captured layers {sorted(features)}")
         labels = (log_odds > 0).float()
+        if groups is not None and any(len(ids) != len(labels) for ids in groups):
+            raise ValueError("each grouping in groups must have one id per captured row")
         heads = []
         for layer in layers:
-            trained = train_head(features[layer].to(self.device), labels, config)
+            trained = train_head(features[layer].to(self.device), labels, config, groups)
             head_bytes = trained.to_bytes()
             heads.append(
                 {

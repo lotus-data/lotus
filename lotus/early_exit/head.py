@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -31,7 +31,8 @@ class HeadConfig:
     class_balanced: bool = True
     seed: int = 42
     #: "oof" scores every row with a cross-fit head that did not train on it and deploys a head refit
-    #: on all rows; "final" deploys the head fit on the training split and scores every row with it.
+    #: on all rows; "final" deploys the head fit on the training split and scores every row with it,
+    #: certifying on the validation split only.
     head_scores: str = "oof"
 
     def __post_init__(self) -> None:
@@ -119,7 +120,8 @@ class TrainedHead(SavedHead):
 
     #: Probability per row, shape ``(n,)``; 0.5 everywhere when the head did not pass the AUC gate.
     scores: torch.Tensor
-    #: False for the rows the scoring head trained on (``head_scores="final"`` only).
+    #: False for a row the scoring head trained on, or that shares a group with one
+    #: (``head_scores="final"`` only).
     held_out: torch.Tensor
 
 
@@ -177,6 +179,31 @@ def _stratified_folds(labels: np.ndarray, k: int, rng: np.random.Generator) -> l
     return [np.array(sorted(fold), dtype=int) for fold in folds if fold]
 
 
+def _splits(
+    labels: np.ndarray, groups: np.ndarray | None, k: int, rng: np.random.Generator, diagonal: bool = False
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """``(train_idx, hold_idx)`` of up to ``k`` folds per grouping; every row is held out once.
+
+    Without ``groups`` the folds are over rows, stratified by label. With ``groups`` ``[n, g]`` the
+    values of each column are dealt into ``k`` folds, and a row is held out with the rows that share
+    its fold in every column. Its fit uses the rows that share its fold in none, so no value of a
+    held-out row appears in the fit. ``diagonal`` keeps the hold-outs with one fold number in every
+    column: at most ``k`` fits, which hold out only part of the rows when ``g > 1``.
+    """
+    if groups is None:
+        all_idx = np.arange(len(labels))
+        return [(np.setdiff1d(all_idx, hold), hold) for hold in _stratified_folds(labels, k, rng)]
+    folds = np.empty_like(groups)
+    for column in range(groups.shape[1]):
+        values, inverse = np.unique(groups[:, column], return_inverse=True)
+        folds[:, column] = (rng.permutation(len(values)) % k)[inverse]
+    cells = np.unique(folds, axis=0)
+    same = (cells == cells[:, :1]).all(axis=1)
+    if diagonal and same.any():
+        cells = cells[same]
+    return [(np.where((folds != cell).all(axis=1))[0], np.where((folds == cell).all(axis=1))[0]) for cell in cells]
+
+
 def _fit(
     feats: torch.Tensor,
     y: torch.Tensor,
@@ -228,16 +255,18 @@ def _logits(head: EarlyExitHead, feats: torch.Tensor) -> np.ndarray:
     return head(feats).cpu().numpy()
 
 
-def _select_architecture(feats: torch.Tensor, y: torch.Tensor, labels: np.ndarray, cfg: HeadConfig) -> Arch:
+def _select_architecture(
+    feats: torch.Tensor, y: torch.Tensor, labels: np.ndarray, groups: np.ndarray | None, cfg: HeadConfig
+) -> Arch:
     """The grid architecture with the best mean hold-out accuracy over ``cfg.select_folds`` folds."""
-    folds = _stratified_folds(labels, cfg.select_folds, np.random.default_rng(cfg.seed + 1_000_003))
-    all_idx = np.arange(len(labels))
+    rng = np.random.default_rng(cfg.seed + 1_000_003)
+    splits = [split for split in _splits(labels, groups, cfg.select_folds, rng, diagonal=True) if len(split[0])]
     best_arch, best_accuracy = cfg.architectures()[0], -1.0
     for cand_idx, arch in enumerate(cfg.architectures()):
         accuracies = []
-        for fold_idx, hold_idx in enumerate(folds):
+        for fold_idx, (train_idx, hold_idx) in enumerate(splits):
             torch.manual_seed(cfg.seed + cand_idx * cfg.select_folds + fold_idx)
-            head, _ = _fit(feats, y, np.setdiff1d(all_idx, hold_idx), hold_idx, arch, cfg, cfg.epochs)
+            head, _ = _fit(feats, y, train_idx, hold_idx, arch, cfg, cfg.epochs)
             accuracies.append(float(((_logits(head, feats[hold_idx]) > 0) == (labels[hold_idx] == 1)).mean()))
         if float(np.mean(accuracies)) > best_accuracy:
             best_arch, best_accuracy = arch, float(np.mean(accuracies))
@@ -252,11 +281,20 @@ def _result(head: EarlyExitHead, cfg: HeadConfig, val_auc: float, passed: bool, 
     )
 
 
-def train_head(features: torch.Tensor, labels: torch.Tensor, cfg: HeadConfig = HeadConfig()) -> TrainedHead:
+def train_head(
+    features: torch.Tensor,
+    labels: torch.Tensor,
+    cfg: HeadConfig = HeadConfig(),
+    groups: Sequence[Sequence[int]] | None = None,
+) -> TrainedHead:
     """Train one head on ``features`` ``[n, H]`` and 0/1 ``labels`` ``[n]``, on the features' device.
 
-    Steps: architecture search, an epoch budget from an early-stopped fit on a stratified split,
+    Steps: architecture search, an epoch budget from an early-stopped fit on a held-out split,
     cross-fit scores for every row, the AUC gate, and the deployed head.
+
+    ``groups`` holds one list of ``n`` ids per grouping. Rows that share an id are never split
+    between a fit and the rows it scores, so a score says how the head does on an id it has not
+    seen. A join's pairs are grouped by their left row and by their right row.
     """
     if features.ndim != 2 or labels.ndim != 1 or features.shape[0] != labels.shape[0]:
         raise ValueError("features must be [n, H] and labels [n]")
@@ -264,16 +302,27 @@ def train_head(features: torch.Tensor, labels: torch.Tensor, cfg: HeadConfig = H
     y = labels.to(feats.device).float()
     n = int(feats.shape[0])
     labels_np = y.cpu().numpy().astype(int)
+    group_ids: np.ndarray | None = None
+    if groups:
+        if any(len(ids) != n for ids in groups):
+            raise ValueError("each grouping in groups must have one id per row")
+        # A grouping with one id cannot be held out.
+        columns = [np.unique(np.asarray(ids), return_inverse=True)[1].reshape(n) for ids in groups]
+        columns = [column for column in columns if column.max() > 0]
+        group_ids = np.stack(columns, axis=1) if columns else None
     first_arch = cfg.architectures()[0]
     if n < 8 or labels_np.min() == labels_np.max():
         return _result(EarlyExitHead(int(feats.shape[1]), first_arch).to(feats.device), cfg, 0.5, False, np.zeros(n))
 
-    arch = _select_architecture(feats, y, labels_np, cfg)
+    arch = _select_architecture(feats, y, labels_np, group_ids, cfg)
 
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
     val_fraction = max(0.05, min(0.9, 1.0 - cfg.train_val_split))
-    pre_train, pre_val = _stratified_split(labels_np, val_fraction, rng)
+    if group_ids is None:
+        pre_train, pre_val = _stratified_split(labels_np, val_fraction, rng)
+    else:
+        pre_train, pre_val = _splits(labels_np, group_ids, max(2, round(1.0 / val_fraction)), rng, diagonal=True)[0]
     if len(pre_train) < 4 or len(np.unique(labels_np[pre_train])) < 2:
         return _result(EarlyExitHead(int(feats.shape[1]), arch).to(feats.device), cfg, 0.5, False, np.zeros(n))
     pre_head, best_epoch = _fit(feats, y, pre_train, pre_val, arch, cfg, cfg.epochs)
@@ -284,13 +333,13 @@ def train_head(features: torch.Tensor, labels: torch.Tensor, cfg: HeadConfig = H
         val_auc = roc_auc(labels_np[pre_val], logits[pre_val])
         passed = bool(len(np.unique(labels_np[pre_val])) == 2 and val_auc >= cfg.min_val_auc)
         result = _result(pre_head, cfg, val_auc, passed, logits)
-        result.held_out[pre_train] = False
+        result.held_out[:] = False
+        result.held_out[pre_val] = True
         return result
 
     all_idx = np.arange(n)
     oof = np.full(n, np.nan)
-    for hold_idx in _stratified_folds(labels_np, cfg.cv_folds, rng):
-        train_idx = np.setdiff1d(all_idx, hold_idx)
+    for train_idx, hold_idx in _splits(labels_np, group_ids, cfg.cv_folds, rng):
         if len(np.unique(labels_np[train_idx])) < 2:
             continue
         fold_head, _ = _fit(feats, y, train_idx, None, arch, cfg, epochs)
