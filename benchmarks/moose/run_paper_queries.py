@@ -1,11 +1,11 @@
 """Benchmark MooseOptimizer on the single-table query sets of the MOOSE paper.
 
-Each query is a chain of semantic filters and extractions over one table. For every query the
-script profiles the pipeline once on a uniform sample of the table, then tunes and runs three
-plans on the whole table:
+Each query is a sequence of semantic filters and extractions over one table. For every query the
+script calibrates the pipeline once on a uniform sample of the table, then solves for and runs
+three plans on the whole table:
 
-- ``reference``: the pipeline as written, every row decided by the main model;
-- ``equal_split``: every tuned operator gets the same share of the target, ``t ** (1 / k)``,
+- ``reference``: the oracle plan, the pipeline as written with every row decided by the main LM;
+- ``equal_split``: every operator with a cascade gets the same share of the target, ``t ** (1 / k)``,
   and takes its cheapest certified cascade on its own;
 - ``moose``: the order and the cascades chosen jointly for the target.
 
@@ -19,7 +19,7 @@ Usage:
         --table reviews_1000.csv --max-queries 5 --out movie.jsonl
 
 With ``--helper-model`` and ``--helper-api-base`` the proxy is that second, smaller served model
-instead of an early exit from the main one.
+instead of an early exit from the main LM.
 """
 
 import argparse
@@ -39,34 +39,34 @@ from lotus.models import EarlyExitLM, EarlyExitProxy
 
 
 class EqualSplitOptimizer(MooseOptimizer):
-    """The baseline: no joint allocation. The order is still searched, for the points it is given."""
+    """The baseline: every operator gets the same share of the target. The order is still searched."""
 
-    def _solve_ops(self, plan: Any, precision: float, recall: float) -> Any:
-        tuned = max(len(plan.candidates), 1)
+    def _solve_ops(self, search: Any, precision: float, recall: float) -> Any:
+        cascades = max(len(search.proxies), 1)
         # A hair above the exact share, so that the product of the shares is not below the target.
-        share = (precision ** (1 / tuned) + 1e-12, recall ** (1 / tuned) + 1e-12)
-        menus = []
-        for position, menu in enumerate(plan.menus):
-            certified = [point for point in menu if point.pi >= share[0] and point.rho >= share[1]]
-            menus.append([min(certified, key=lambda point: point.r + plan.side_cost(position, point))])
-        # The chosen points meet the target by construction, so only the order is left to search.
-        return super()._solve_ops(replace(plan, menus=menus), 1e-9, 1e-9)
+        share = (precision ** (1 / cascades) + 1e-12, recall ** (1 / cascades) + 1e-12)
+        chosen = []
+        for position, candidates in enumerate(search.implementations):
+            certified = [each for each in candidates if each.pi >= share[0] and each.rho >= share[1]]
+            chosen.append([min(certified, key=lambda each: each.cost + search.side_cost(position, each))])
+        # The chosen implementations meet the target by construction, so only the order is left to search.
+        return super()._solve_ops(replace(search, implementations=chosen), 1e-9, 1e-9)
 
 
-def pipeline_of(steps: list[dict[str, Any]]) -> LazyFrame:
+def pipeline_of(operators: list[dict[str, Any]]) -> LazyFrame:
     """The LazyFrame of a paper query: ``{table.column}`` becomes ``{column}``, ``[name]`` an output column."""
     lf = LazyFrame()
-    for step in steps:
-        expression = re.sub(r"\{\w+\.(\w+)\}", r"{\1}", step["expression"])
-        if step["type"] == "LogicalFilter":
+    for operator in operators:
+        expression = re.sub(r"\{\w+\.(\w+)\}", r"{\1}", operator["expression"])
+        if operator["type"] == "LogicalFilter":
             lf = lf.sem_filter(expression)
-        elif step["type"] == "LogicalExtract":
+        elif operator["type"] == "LogicalExtract":
             name = re.search(r"\[(\w+)\]", expression)
             if name is None:
                 raise ValueError(f"no [output] in {expression!r}")
             lf = lf.sem_map(expression.replace(name.group(0), name.group(1)), suffix=name.group(1))
         else:
-            raise ValueError(f"{step['type']} is not supported: this script runs single-table queries")
+            raise ValueError(f"{operator['type']} is not supported: this script runs single-table queries")
     return lf
 
 
@@ -109,26 +109,26 @@ def main() -> None:
     sample = table.sample(frac=args.train_fraction, random_state=args.seed)
     with open(args.queries) as file:
         queries = json.load(file)["datasets"][args.dataset]["ordered_queries"]
-    plans = [query["payload"]["_ground_truth_logical_plan"] for query in queries]
+    logical_plans = [query["payload"]["_ground_truth_logical_plan"] for query in queries]
     chosen = [
-        (number, steps)
-        for number, steps in enumerate(plans)
-        if sum(step["type"] == "LogicalFilter" for step in steps) >= args.min_filters
+        (number, operators)
+        for number, operators in enumerate(logical_plans)
+        if sum(operator["type"] == "LogicalFilter" for operator in operators) >= args.min_filters
     ][: args.max_queries]
     settings = {"failure_probability": args.failure_probability, "sample_seed": args.seed}
 
     with open(args.out, "a") as out:
-        for number, steps in chosen:
-            lf = pipeline_of(steps)
+        for number, operators in chosen:
+            lf = pipeline_of(operators)
             start = time.perf_counter()
-            profile = MooseOptimizer(args.target, args.target, **settings).profile(lf._nodes, sample)
+            calibration = MooseOptimizer(args.target, args.target, **settings).calibrate(lf._nodes, sample)
             record: dict[str, Any] = {
                 "dataset": args.dataset,
                 "query": number,
-                "operators": [step["type"].replace("Logical", "") for step in steps],
+                "operators": [operator["type"].replace("Logical", "") for operator in operators],
                 "proxy": args.helper_model or "early_exit",
                 "target": args.target,
-                "profile_seconds": time.perf_counter() - start,
+                "calibration_seconds": time.perf_counter() - start,
             }
             arms = {
                 "reference": MooseOptimizer(1.0, 1.0, reorder=False, **settings),
@@ -137,7 +137,7 @@ def main() -> None:
             }
             rows: dict[str, set[Any]] = {}
             for arm, optimizer in arms.items():
-                result, seconds = timed(LazyFrame(_nodes=optimizer.tune(lf._nodes, profile)), table)
+                result, seconds = timed(LazyFrame(_nodes=optimizer.solve(lf._nodes, calibration)), table)
                 rows[arm] = set(result.index)
                 correct = len(rows[arm] & rows["reference"])
                 record[arm] = {
@@ -145,9 +145,10 @@ def main() -> None:
                     "rows": len(result),
                     "precision": correct / len(result) if len(result) else 1.0,
                     "recall": correct / len(rows["reference"]) if rows["reference"] else 1.0,
-                    "expected_cost": optimizer.report.expected_cost,
+                    "execution_cost": optimizer.report.execution_cost,
                     "plan": [
-                        f"{op.operator[:40]} {op.proxy or 'oracle'}@{op.layer}" for op in optimizer.report.operators
+                        f"{op.operator[:40]} {op.proxy or 'oracle'}@{op.exit_layer}"
+                        for op in optimizer.report.operators
                     ],
                 }
             memory = httpx.get(f"{args.api_base}/status").json()["device_memory"]

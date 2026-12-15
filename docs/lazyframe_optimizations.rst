@@ -220,7 +220,7 @@ increase main-LM calls.
 Multi-Operator Optimization
 ---------------------------
 
-``CascadeOptimizer`` tunes each operator for its own target. ``MooseOptimizer``
+``CascadeOptimizer`` learns the thresholds of each operator for its own target. ``MooseOptimizer``
 takes one target for the whole pipeline and jointly picks the operator order
 and the cascade of every filter and join. See :doc:`moose_optimizer`.
 

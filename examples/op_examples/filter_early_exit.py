@@ -1,6 +1,6 @@
 """sem_filter with an early-exit cascade.
 
-The proxy is the main model's own first layers: a small head reads an intermediate layer and
+The proxy is the main LM's own first layers: a small head reads an intermediate layer and
 decides the rows it is sure about; the other rows continue through the rest of the model. The
 head, the exit layer and the thresholds are learned on a sample of the table.
 

@@ -131,41 +131,45 @@ def _cascades(lf: LazyFrame) -> list[CascadeArgs | None]:
     return [node.cascade_args for node in lf._nodes if isinstance(node, SemFilterNode)]
 
 
-def test_moose_tunes_every_filter_and_the_plan_executes(table):
+def test_moose_cascades_every_filter_and_the_plan_executes(table):
     df, _ = table
     lf = LazyFrame().sem_filter(ABOUT_A).sem_filter(ABOUT_B)
     optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9, cost_metric=COSTS)
-    tuned = lf.optimize([optimizer], train_data=df)
+    optimized = lf.optimize([optimizer], train_data=df)
 
-    for args in _cascades(tuned):
+    for args in _cascades(optimized):
         assert args is not None and not args.calibrate_proxy_scores
         assert args.filter_neg_cascade_threshold < args.filter_pos_cascade_threshold
     assert optimizer.report.precision >= 0.9 and optimizer.report.recall >= 0.9
-    assert optimizer.report.expected_cost < optimizer.report.oracle_cost
-    # The helper is right wherever it is confident, so the tuned plan returns the oracle's rows.
-    assert sorted(tuned.execute(df).index) == sorted(lf.execute(df).index)
+    assert optimizer.report.execution_cost < optimizer.report.oracle_plan_cost
+    # The helper is right wherever it is confident, so the optimized plan returns the oracle's rows.
+    assert sorted(optimized.execute(df).index) == sorted(lf.execute(df).index)
 
 
 def test_moose_reorders_within_column_dependencies(table):
     df, _ = table
     needs_map = "{text} with {_map} is about B"
     lf = LazyFrame().sem_map("Summarize {text}").sem_filter(needs_map).sem_filter(ABOUT_A)
-    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=df)
+    optimized = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=df)
 
     # The independent filter runs first, so the map is paid on half of the rows; the filter that
     # reads the map's column stays after it.
-    assert _order(tuned) == [f"sem_filter({ABOUT_A!r})", "sem_map('Summarize {text}')", f"sem_filter({needs_map!r})"]
+    assert _order(optimized) == [
+        f"sem_filter({ABOUT_A!r})",
+        "sem_map('Summarize {text}')",
+        f"sem_filter({needs_map!r})",
+    ]
 
 
 def test_moose_whole_table_operator(table):
     df, _ = table
     lf = LazyFrame().sem_filter(ABOUT_A).sem_map("Summarize {text}").sem_search("text", "cats", K=5)
-    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=df)
+    optimized = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=df)
 
     # The map moves after the search and runs on 5 rows. The filter cannot cross the search, and
     # stays on the oracle because a top-K can amplify the errors of its input.
-    assert [s.split("(")[0] for s in _order(tuned)] == ["sem_filter", "sem_search", "sem_map"]
-    assert _cascades(tuned) == [None]
+    assert [s.split("(")[0] for s in _order(optimized)] == ["sem_filter", "sem_search", "sem_map"]
+    assert _cascades(optimized) == [None]
 
     trusting = MooseOptimizer(0.9, 0.9, cost_metric=COSTS, assume_whole_table_preserves_accuracy=True)
     assert _cascades(lf.optimize([trusting], train_data=df))[0] is not None
@@ -175,11 +179,11 @@ def test_moose_declared_cost_changes_the_plan(table):
     df, _ = table
     lf = LazyFrame().sem_filter(ABOUT_A).sem_filter(ABOUT_B)
     dear_helper = MooseOptimizer(0.9, 0.9, cost_metric={"lm": 1.0, "helper_lm": 2.0})
-    tuned = lf.optimize([dear_helper], train_data=df)
+    optimized = lf.optimize([dear_helper], train_data=df)
 
     # A helper dearer than the oracle is never used; the more selective filter then goes first.
-    assert _cascades(tuned) == [None, None]
-    assert _order(tuned) == [f"sem_filter({ABOUT_B!r})", f"sem_filter({ABOUT_A!r})"]
+    assert _cascades(optimized) == [None, None]
+    assert _order(optimized) == [f"sem_filter({ABOUT_B!r})", f"sem_filter({ABOUT_A!r})"]
 
 
 def test_moose_requires_train_data(models):
@@ -187,18 +191,18 @@ def test_moose_requires_train_data(models):
         LazyFrame().sem_filter(ABOUT_A).optimize([MooseOptimizer(0.9, 0.9)])
 
 
-def test_moose_reuses_a_saved_profile(table, tmp_path):
+def test_moose_reuses_a_saved_calibration(table, tmp_path):
     df, completion = table
     lf = LazyFrame().sem_filter(ABOUT_A).sem_filter(ABOUT_B)
-    path = tmp_path / "profile.json"
-    lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS, profile_path=path)], train_data=df)
+    path = tmp_path / "calibration.json"
+    lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS, calibration_path=path)], train_data=df)
     assert completion.call_count > 0
 
     completion.reset_mock()
-    looser = MooseOptimizer(0.7, 0.7, cost_metric=COSTS, profile_path=path)
-    tuned = lf.optimize([looser])
+    looser = MooseOptimizer(0.7, 0.7, cost_metric=COSTS, calibration_path=path)
+    optimized = lf.optimize([looser])
     assert completion.call_count == 0
-    assert all(args is not None for args in _cascades(tuned))
+    assert all(args is not None for args in _cascades(optimized))
 
 
 def test_moose_union_bounds(table):
@@ -207,16 +211,16 @@ def test_moose_union_bounds(table):
     for drop_duplicates in (False, True):
         lf = LazyFrame.concat([base.sem_filter(ABOUT_A), base.sem_filter(ABOUT_B)], drop_duplicates=drop_duplicates)
         optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9, cost_metric=COSTS)
-        tuned = lf.optimize([optimizer], train_data=df)
+        optimized = lf.optimize([optimizer], train_data=df)
 
-        # Each branch is tuned on its own. A union that keeps duplicates is as accurate as its
+        # Each branch gets its cascades on its own. A union that keeps duplicates is as accurate as its
         # weakest branch; one that removes them is bounded by the branches' error odds added up.
         branches = [(op.precision, op.recall) for op in optimizer.report.operators]
         assert all(op.proxy == "helper_lm" for op in optimizer.report.operators)
         expected = accuracy.union(branches, drop_duplicates)
         assert (optimizer.report.precision, optimizer.report.recall) == pytest.approx(expected)
         assert expected[0] >= 0.9 and (expected[0] < min(p for p, _ in branches)) == drop_duplicates
-        assert sorted(tuned.execute(df)["text"]) == sorted(lf.execute(df)["text"])
+        assert sorted(optimized.execute(df)["text"]) == sorted(lf.execute(df)["text"])
 
 
 ################################################################################
@@ -282,41 +286,41 @@ def test_join_cascade_on_filtered_and_repeated_rows(tables):
     assert _rows(left.sem_join(right, MATCHES, cascade_args=args)) == _rows(left.sem_join(right, MATCHES))
 
 
-def test_moose_moves_filters_across_a_join_and_tunes_it(tables):
+def test_moose_moves_filters_across_a_join_and_cascades_it(tables):
     papers, reviewers = tables
     lf = LazyFrame().sem_join(reviewers, MATCHES).sem_filter(SENIOR).sem_filter(PAPER_ABOUT_A)
     optimizer = MooseOptimizer(0.9, 0.9, cost_metric={**COSTS, "rm": 0.001}, join_sample_ratio=0.5)
-    tuned = lf.optimize([optimizer], train_data=papers)
+    optimized = lf.optimize([optimizer], train_data=papers)
 
     # Each filter runs on its own table before the join: one in the pipeline, the other in the
     # join's right input. The join compares embeddings and asks the oracle about the rest.
-    assert _order(tuned) == [f"sem_filter({PAPER_ABOUT_A!r})", lf._nodes[1].signature()]
-    join = tuned._nodes[-1]
+    assert _order(optimized) == [f"sem_filter({PAPER_ABOUT_A!r})", lf._nodes[1].signature()]
+    join = optimized._nodes[-1]
     assert isinstance(join, SemJoinNode) and _order(join.right_lf) == [f"sem_filter({SENIOR!r})"]
     assert join.cascade_args.join_cascade_strategy == "search_filter"
     assert optimizer.report.precision >= 0.9 and optimizer.report.recall >= 0.9
-    assert optimizer.report.expected_cost < optimizer.report.oracle_cost / 10
-    assert _rows(tuned.execute(papers)) == _rows(lf.execute(papers))
+    assert optimizer.report.execution_cost < optimizer.report.oracle_plan_cost / 10
+    assert _rows(optimized.execute(papers)) == _rows(lf.execute(papers))
 
 
 def test_moose_keeps_the_written_column_order(tables):
     papers, reviewers = tables
     lf = LazyFrame().sem_join(reviewers, MATCHES).sem_map("Summarize {paper}")
-    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
+    optimized = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
 
     # The map runs once per paper, before the join, and its column still comes last.
-    assert [s.split("(")[0] for s in _order(tuned)] == ["sem_map", "sem_join", "column_order"]
-    assert list(tuned.execute(papers).columns) == list(lf.execute(papers).columns) == ["paper", "reviewer", "_map"]
+    assert [s.split("(")[0] for s in _order(optimized)] == ["sem_map", "sem_join", "column_order"]
+    assert list(optimized.execute(papers).columns) == list(lf.execute(papers).columns) == ["paper", "reviewer", "_map"]
 
 
 def test_moose_moves_a_filter_before_a_similarity_join(tables):
     papers, reviewers = tables
     indexed = reviewers.sem_index("reviewer", "reviewer_index")
     lf = LazyFrame().sem_sim_join(indexed, left_on="paper", right_on="reviewer", K=2).sem_filter(PAPER_ABOUT_A)
-    tuned = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
+    optimized = lf.optimize([MooseOptimizer(0.9, 0.9, cost_metric=COSTS)], train_data=papers)
 
     # Each paper gets its two nearest reviewers whichever papers are left, so the filter runs
     # first, on a paper once instead of once per reviewer.
-    assert [s.split("(")[0] for s in _order(tuned)] == ["sem_filter", "sem_sim_join"]
-    assert _cascades(tuned)[0] is not None
-    assert _rows(tuned.execute(papers)) == _rows(lf.execute(papers))
+    assert [s.split("(")[0] for s in _order(optimized)] == ["sem_filter", "sem_sim_join"]
+    assert _cascades(optimized)[0] is not None
+    assert _rows(optimized.execute(papers)) == _rows(lf.execute(papers))

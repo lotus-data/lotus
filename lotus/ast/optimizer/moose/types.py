@@ -14,32 +14,32 @@ Key = Hashable
 class AccuracyTarget:
     precision: float
     recall: float
-    probability: float
+    confidence: float
 
 
 @dataclass(frozen=True)
-class OperatingPoint:
-    """One cascade point of an operator: a proxy, its two thresholds and the oracle on the rest.
+class Implementation:
+    """One way to run an operator: a proxy, its two thresholds and the oracle on the rest.
 
     A row is accepted at ``score >= pos_threshold``, otherwise rejected at
     ``score <= neg_threshold``, otherwise sent to the oracle. ``pi`` and ``rho`` are the certified
-    precision and recall, ``b_pi`` and ``b_rho`` their ``-log``. ``r`` is the cost per input row
-    and ``s`` the share of input rows the operator keeps.
+    precision and recall, ``b_pi`` and ``b_rho`` their ``-log``. ``cost`` is per input row and
+    ``selectivity`` the share of input rows the operator returns.
     """
 
     pi: float
     rho: float
-    r: float
-    s: float
+    cost: float
+    selectivity: float
     b_pi: float
     b_rho: float
     neg_threshold: float
     pos_threshold: float
     #: The proxy the thresholds apply to, and its exit layer when it is an early exit.
-    proxy_impl_id: str | None = None
-    layer_candidate: int | None = None
-    #: Share of input rows sent to the oracle.
-    unsure_fraction: float = 0.0
+    proxy: str | None = None
+    exit_layer: int | None = None
+    #: Share of input rows the proxy leaves uncertain, which go to the oracle.
+    uncertain_fraction: float = 0.0
     #: The oracle runs on every row; the thresholds are not used.
     pure_oracle: bool = False
 
@@ -61,14 +61,14 @@ class ThresholdSweeps:
 
 
 @dataclass(frozen=True)
-class Allocation:
-    """Per-stage certified targets, the chosen points, their cost, their order and the solver used."""
+class Solution:
+    """Per-operator certified targets, the chosen implementations, their cost and order, and the solver used."""
 
     targets: dict[Key, AccuracyTarget]
     cost: float
-    plan: dict[Key, OperatingPoint]
+    implementations: dict[Key, Implementation]
     order: tuple[Key, ...]
     solver: str = ""
 
 
-Menus = dict[Key, list[OperatingPoint]]
+Implementations = dict[Key, list[Implementation]]

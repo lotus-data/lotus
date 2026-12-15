@@ -2,7 +2,7 @@ Early-Exit Cascades
 ===================
 
 A cascade needs a cheap proxy. ``ProxyModel.HELPER_LM`` uses a second,
-smaller model. ``ProxyModel.EARLY_EXIT`` uses the main model itself: a small
+smaller model. ``ProxyModel.EARLY_EXIT`` uses the main LM itself: a small
 head reads the hidden state of an intermediate layer and decides the rows it
 is sure about. A row it is not sure about continues through the remaining
 layers, so the work done for the proxy is not repeated for the oracle.

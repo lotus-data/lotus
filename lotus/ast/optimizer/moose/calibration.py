@@ -1,9 +1,9 @@
 """Runs each operator of a pipeline on the calibration sample.
 
-Every operator is profiled on the whole sample, not on the rows the operators before it keep, so
+Every operator is calibrated on the whole sample, not on the rows the operators before it keep, so
 the measurements do not depend on the order the solver later picks. A filter is evaluated but not
 applied; an operator that adds columns is applied, so later operators find their inputs. A join is
-profiled on a uniform sample of the pairs of its two inputs' samples, and the operators after it
+calibrated on a uniform sample of the pairs of its two inputs' samples, and the operators after it
 on the pairs of that sample that match.
 """
 
@@ -39,19 +39,19 @@ from lotus.templates import task_instructions
 from lotus.types import ReasoningStrategy
 
 from . import cost as costs
-from .plan import Chain, Kind, Stage, join_columns, real_column
+from .plan import Kind, LogicalPlan, Operator, join_columns, real_column
 
 HELPER_LM = "helper_lm"
 EARLY_EXIT = "early_exit"
 #: A join's proxy: the similarity of the two columns' embeddings.
 EMBEDDING = "embedding"
 
-#: A join is profiled on at least this many pairs, when its samples have them.
+#: A join is calibrated on at least this many pairs, when its samples have them.
 MIN_JOIN_PAIRS = 200
 
 
 @dataclass
-class ProxyProfile:
+class ProxyCalibration:
     """One candidate proxy of a filter or join: its score for each sample row (or pair) and what a
     call costs. A join's proxy costs ``cost`` per row of either input."""
 
@@ -60,95 +60,95 @@ class ProxyProfile:
     cost: float
     #: Cost of the oracle on a row the proxy passed on. ``None``: the oracle's usual cost.
     escalation_cost: float | None = None
-    #: An early exit: the layer and the file of its trained head.
-    layer: int | None = None
+    #: An early exit: the exit layer and the file of its trained head.
+    exit_layer: int | None = None
     head_path: str | None = None
     #: The sample rows the proxy may be certified on. ``None``: all of them.
     rows: list[int] | None = None
 
 
 @dataclass
-class StageProfile:
+class OperatorCalibration:
     #: Cost of the operator per input row. For a filter, the cost of the oracle; for a join, the
     #: cost of the oracle per pair.
     cost: float = 0.0
     #: Rows out per row in. For a join, per pair of input rows.
-    keep: float = 1.0
+    selectivity: float = 1.0
     #: A filter's oracle answer for each sample row, or a join's for each sampled pair.
     labels: list[bool] | None = None
-    proxies: list[ProxyProfile] = field(default_factory=list)
+    proxies: list[ProxyCalibration] = field(default_factory=list)
     writes: list[str] = field(default_factory=list)
     removes: list[str] = field(default_factory=list)
     note: str = ""
-    #: A join: the profile of its right input.
-    right: "Profile | None" = None
+    #: A join: the calibration of its right input.
+    right: "Calibration | None" = None
 
 
 @dataclass
-class Profile:
-    """What profiling learned about one LazyFrame. ``stages`` is aligned with its operators."""
+class Calibration:
+    """What calibration learned about one LazyFrame. ``operators`` is aligned with its operators."""
 
     signatures: list[str]
     sample_size: int
     #: Rows of the table the LazyFrame starts from, at execution.
-    table_size: float
-    stages: list[StageProfile]
-    #: Operators from this position on could not be profiled and stay as written.
+    table_cardinality: float
+    operators: list[OperatorCalibration]
+    #: Operators from this position on could not be calibrated and stay as written.
     tail_start: int
     #: Columns of the table the LazyFrame starts from.
     columns: list[str] = field(default_factory=list)
-    #: Columns after the last profiled operator, in the order the written plan returns them.
+    #: Columns after the last calibrated operator, in the order the written plan returns them.
     output_columns: list[str] = field(default_factory=list)
-    #: The profiles of the LazyFrames it concatenates, if it starts from a union.
-    branches: list["Profile"] = field(default_factory=list)
+    #: The calibrations of the LazyFrames it concatenates, if it starts from a union.
+    branches: list["Calibration"] = field(default_factory=list)
 
     def save(self, path: str | Path) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(json.dumps(asdict(self)))
 
     @classmethod
-    def load(cls, path: str | Path) -> "Profile":
+    def load(cls, path: str | Path) -> "Calibration":
         return cls._from_dict(json.loads(Path(path).read_text()))
 
     @classmethod
-    def _from_dict(cls, data: dict[str, Any]) -> "Profile":
-        stages = [
-            StageProfile(
+    def _from_dict(cls, data: dict[str, Any]) -> "Calibration":
+        operators = [
+            OperatorCalibration(
                 **{
-                    **stage,
-                    "proxies": [ProxyProfile(**proxy) for proxy in stage["proxies"]],
-                    "right": cls._from_dict(stage["right"]) if stage.get("right") else None,
+                    **op,
+                    "proxies": [ProxyCalibration(**proxy) for proxy in op["proxies"]],
+                    "right": cls._from_dict(op["right"]) if op.get("right") else None,
                 }
             )
-            for stage in data["stages"]
+            for op in data["operators"]
         ]
         branches = [cls._from_dict(branch) for branch in data.get("branches", [])]
-        return cls(**{**data, "stages": stages, "branches": branches})
+        return cls(**{**data, "operators": operators, "branches": branches})
 
-    def matches(self, chain: Chain) -> bool:
-        """Whether this is the profile of ``chain``."""
-        if self.signatures != [signature(stage.node) for stage in chain.stages]:
+    def matches(self, plan: LogicalPlan) -> bool:
+        """Whether this is the calibration of ``plan``."""
+        if self.signatures != [signature(op.node) for op in plan.ops]:
             return False
-        if len(self.branches) != len(chain.branches):
+        if len(self.branches) != len(plan.branches):
             return False
-        nested = list(zip(self.branches, chain.branches))
-        for result, stage in zip(self.stages, chain.stages):
+        nested = list(zip(self.branches, plan.branches))
+        for result, op in zip(self.operators, plan.ops):
             if result.right is not None:
-                if stage.right is None:
+                if op.right is None:
                     return False
-                nested.append((result.right, stage.right))
-        return all(profile.matches(inner) for profile, inner in nested)
+                nested.append((result.right, op.right))
+        return all(calibration.matches(inner) for calibration, inner in nested)
 
     def output_rows(self) -> float:
-        """Rows the profiled operators return at execution, all of them run by the oracle."""
-        rows = float(self.table_size)
-        for result in self.stages[: self.tail_start]:
-            rows *= result.keep * (result.right.output_rows() if result.right is not None else 1.0)
+        """Rows the calibrated operators return at execution, all of them run by the oracle."""
+        rows = float(self.table_cardinality)
+        for result in self.operators[: self.tail_start]:
+            rows *= result.selectivity * (result.right.output_rows() if result.right is not None else 1.0)
         return rows
 
 
 def signature(node: BaseNode) -> str:
-    """Identifies an operator, so a saved profile is not applied to another pipeline."""
+    """Identifies an operator, so a saved calibration is not applied to another pipeline."""
     return f"{type(node).__name__}:{getattr(node, 'user_instruction', None) or node.signature()}"
 
 
@@ -201,7 +201,7 @@ def _run_filter(
         strategy=node.strategy,
         logprobs=proxy,
         safe_mode=False,
-        progress_bar_desc="Profiling helper LM" if proxy else "Profiling oracle",
+        progress_bar_desc="Calibrating helper LM" if proxy else "Calibrating oracle",
         additional_cot_instructions="" if proxy else node.additional_cot_instructions,
         system_prompt=node.system_prompt,
         output_tokens=node.output_tokens,
@@ -213,9 +213,9 @@ def _helper_instruction(node: SemFilterNode) -> str:
     return helper or node.user_instruction
 
 
-def _profile_early_exit(
+def _calibrate_filter_exits(
     node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric, proxy: EarlyExitProxy
-) -> StageProfile:
+) -> OperatorCalibration:
     """A filter on an early-exit model."""
     inputs = _filter_inputs(node, frame, node.user_instruction, node.examples)
     prompts = [
@@ -241,7 +241,7 @@ def _early_exit_result(
     metric: costs.CostMetric,
     proxy: EarlyExitProxy,
     groups: list[list[int]] | None = None,
-) -> StageProfile:
+) -> OperatorCalibration:
     """Labels from one full forward over the prompts, and one candidate proxy per exit layer.
 
     The oracle's answer is the model's choice between the two answer tokens, which is also how a
@@ -252,25 +252,25 @@ def _early_exit_result(
         raise ValueError("cost_metric='dollars' cannot price an early exit; use 'seconds' or a declared cost.")
     calibration = calibrate_early_exit(proxy, with_answer_prefix(prompts, system_prompt), output_tokens, groups)
     declared = costs.declared(metric, node, "lm") if costs.is_declared(metric) else None
-    result = StageProfile(
+    result = OperatorCalibration(
         cost=calibration.oracle_seconds if declared is None else declared,
-        keep=float(np.mean(calibration.labels)),
+        selectivity=float(np.mean(calibration.labels)),
         labels=calibration.labels,
     )
     depth = calibration.num_layers
     for exit_layer in calibration.layers:
-        cost, escalation = exit_layer.seconds, exit_layer.continuation_seconds
+        cost, escalation = exit_layer.prefix_seconds, exit_layer.continuation_seconds
         if declared is not None:
             # A row that stops after L of N layers costs L / N of a call; one that continues, a whole call.
             cost, escalation = declared * exit_layer.layer / depth, declared * (depth - exit_layer.layer) / depth
         held_out = [i for i, usable in enumerate(exit_layer.held_out) if usable]
         result.proxies.append(
-            ProxyProfile(
+            ProxyCalibration(
                 EARLY_EXIT,
                 exit_layer.scores,
                 cost,
                 escalation,
-                layer=exit_layer.layer,
+                exit_layer=exit_layer.layer,
                 head_path=exit_layer.head_path,
                 rows=None if len(held_out) == len(exit_layer.scores) else held_out,
             )
@@ -280,12 +280,12 @@ def _early_exit_result(
     return result
 
 
-def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric) -> StageProfile:
+def _calibrate_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.CostMetric) -> OperatorCalibration:
     rows = len(frame)
     oracle = lotus.settings.lm
     chain_of_thought = node.strategy in (ReasoningStrategy.COT, ReasoningStrategy.ZS_COT)
     if isinstance(lotus.settings.helper_lm, EarlyExitProxy) and not chain_of_thought:
-        return _profile_early_exit(node, frame, metric, lotus.settings.helper_lm)
+        return _calibrate_filter_exits(node, frame, metric, lotus.settings.helper_lm)
     output, oracle_cost = costs.measure(
         metric,
         node,
@@ -295,7 +295,7 @@ def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.Cost
         lambda: _run_filter(node, frame, oracle, node.user_instruction, node.examples, False),
     )
     labels = [bool(x) for x in output.outputs]
-    result = StageProfile(cost=oracle_cost, keep=float(np.mean(labels)) if labels else 1.0, labels=labels)
+    result = OperatorCalibration(cost=oracle_cost, selectivity=float(np.mean(labels)) if labels else 1.0, labels=labels)
 
     helper = lotus.settings.helper_lm
     if chain_of_thought:
@@ -316,16 +316,16 @@ def _profile_filter(node: SemFilterNode, frame: pd.DataFrame, metric: costs.Cost
         scores = helper.format_logprobs_for_filter_cascade(
             helper_output.logprobs, output_tokens=node.output_tokens
         ).positive_probs
-        result.proxies.append(ProxyProfile(HELPER_LM, [float(s) for s in scores], helper_cost))
+        result.proxies.append(ProxyCalibration(HELPER_LM, [float(s) for s in scores], helper_cost))
     return result
 
 
 @dataclass
 class Sampling:
-    """Where profiling gets its data and how it prices it."""
+    """Where calibration gets its data and how it prices it."""
 
-    #: The calibration sample of a chain's table and the table's rows at execution.
-    table: Callable[[Chain], tuple[pd.DataFrame, float]]
+    #: The calibration sample of a logical plan's table and the table's rows at execution.
+    table: Callable[[LogicalPlan], tuple[pd.DataFrame, float]]
     #: Runs a LazyFrame that is used as written (a sem_sim_join's right input) on the training data.
     resolve: Callable[[Any], Any]
     cost_metric: costs.CostMetric
@@ -359,18 +359,18 @@ def _pair_scores(left: pd.Series, right: pd.Series) -> np.ndarray:
     return scores
 
 
-def _runs_as_profiled(chain: Chain, stages: list[Stage]) -> bool:
-    """Whether the rows a chain has after ``stages`` are the ones it has there at execution.
+def _runs_as_calibrated(plan: LogicalPlan, ops: list[Operator]) -> bool:
+    """Whether the rows a logical plan has after ``ops`` are the ones it has there at execution.
 
     True for a DataFrame written into the pipeline. A table from ``train_data`` stands in for
     other rows, and a join pairs the table with rows that may be new.
     """
-    return chain.frame is not None and not any(stage.kind in (Kind.JOIN, Kind.EXPAND) for stage in stages)
+    return plan.frame is not None and not any(op.kind in (Kind.JOIN, Kind.EXPAND) for op in ops)
 
 
-def _profile_sem_join(
+def _calibrate_sem_join(
     node: SemJoinNode, left: pd.DataFrame, right: pd.DataFrame, sampling: Sampling, new_rows: tuple[bool, bool]
-) -> tuple[StageProfile, pd.DataFrame]:
+) -> tuple[OperatorCalibration, pd.DataFrame]:
     """Oracle answers and embedding similarities on a uniform sample of the pairs.
 
     ``new_rows`` says, for the left and the right input, whether the join will run on rows other
@@ -430,14 +430,14 @@ def _profile_sem_join(
                 node.join_instruction,
                 default=node.default,
                 strategy=node.strategy,
-                progress_bar_desc="Profiling join",
+                progress_bar_desc="Calibrating join",
                 **examples,
             ),
         )
-        result = StageProfile(cost=oracle_cost, labels=[bool(x) for x in output.outputs])
+        result = OperatorCalibration(cost=oracle_cost, labels=[bool(x) for x in output.outputs])
     assert result.labels is not None
     labels = result.labels
-    result.keep = float(np.mean(labels))
+    result.selectivity = float(np.mean(labels))
 
     if lotus.settings.rm is None or lotus.settings.vs is None:
         result.note = result.note or "no retrieval model and vector store are configured"
@@ -445,7 +445,7 @@ def _profile_sem_join(
         scores, side_cost = costs.measure(
             metric, node, "rm", None, len(left) + len(right), lambda: _pair_scores(left_values, right_values)
         )
-        result.proxies.append(ProxyProfile(EMBEDDING, [float(x) for x in scores[left_rows, right_rows]], side_cost))
+        result.proxies.append(ProxyCalibration(EMBEDDING, [float(x) for x in scores[left_rows, right_rows]], side_cost))
 
     # The matching pairs, shaped as DataFrame.sem_join returns them.
     shared = [col for col in left.columns if col in right.columns]
@@ -458,12 +458,12 @@ def _profile_sem_join(
     return result, joined
 
 
-def _profile_merge(stage: Stage, left: pd.DataFrame, right: pd.DataFrame) -> tuple[StageProfile, pd.DataFrame]:
+def _calibrate_merge(op: Operator, left: pd.DataFrame, right: pd.DataFrame) -> tuple[OperatorCalibration, pd.DataFrame]:
     """An exact join: free, and its share of matching pairs is that of the samples."""
-    joined = stage.node(left, lambda ref: right)
+    joined = op.node(left, lambda ref: right)
     if not isinstance(joined, pd.DataFrame):
         raise ValueError("the merge does not return a table")
-    return StageProfile(keep=len(joined) / (len(left) * len(right))), joined
+    return OperatorCalibration(selectivity=len(joined) / (len(left) * len(right))), joined
 
 
 def _changed(frame: pd.DataFrame, out: pd.DataFrame) -> list[str]:
@@ -472,10 +472,10 @@ def _changed(frame: pd.DataFrame, out: pd.DataFrame) -> list[str]:
 
 
 def _filter_frame(reads: frozenset[str], frame: pd.DataFrame, inputs: list[pd.DataFrame]) -> pd.DataFrame:
-    """The rows a filter written after a join is profiled on.
+    """The rows a filter written after a join is calibrated on.
 
     A join repeats the rows of its inputs, once per match. A filter is certified on distinct
-    rows, so it is profiled on the join input that has the columns it reads. Failing that, on
+    rows, so it is calibrated on the join input that has the columns it reads. Failing that, on
     the joined rows that differ in those columns.
     """
     if not inputs or not reads:
@@ -491,68 +491,70 @@ def _filter_frame(reads: frozenset[str], frame: pd.DataFrame, inputs: list[pd.Da
     return frame
 
 
-def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFrame | None, list[pd.DataFrame]]:
-    """Profile a chain and the chains it reads from.
+def calibrate_plan(
+    plan: LogicalPlan, sampling: Sampling
+) -> tuple[Calibration, pd.DataFrame | None, list[pd.DataFrame]]:
+    """Calibrate a logical plan and the plans it reads from.
 
-    Records on each stage the columns it writes and removes. Returns the profile, the sample as
-    the chain's operators leave it (``None`` if some could not be profiled), and the samples its
+    Records on each operator the columns it writes and removes. Returns the calibration, the sample
+    as the plan's operators leave it (``None`` if some could not be calibrated), and the samples its
     joins read, smallest first.
     """
-    stages, metric = chain.stages, sampling.cost_metric
-    branches = [profile_chain(branch, sampling)[:2] for branch in chain.branches]
+    ops, metric = plan.ops, sampling.cost_metric
+    branches = [calibrate_plan(branch, sampling)[:2] for branch in plan.branches]
     inputs: list[pd.DataFrame] = []
-    profile = Profile(
-        signatures=[signature(stage.node) for stage in stages],
+    calibration = Calibration(
+        signatures=[signature(op.node) for op in ops],
         sample_size=0,
-        table_size=0.0,
-        stages=[StageProfile() for _ in stages],
+        table_cardinality=0.0,
+        operators=[OperatorCalibration() for _ in ops],
         tail_start=0,
         branches=[branch for branch, _ in branches],
     )
-    if chain.union is None:
-        frame, profile.table_size = sampling.table(chain)
+    if plan.union is None:
+        frame, calibration.table_cardinality = sampling.table(plan)
     elif any(branch_frame is None for _, branch_frame in branches):
-        return profile, None, inputs
+        return calibration, None, inputs
     else:
-        frame = chain.union.fn([branch_frame for _, branch_frame in branches], **(chain.union.kwargs or {}))
-        profile.table_size = sum(branch.output_rows() for branch, _ in branches)
-    profile.sample_size, profile.columns = len(frame), [str(col) for col in frame.columns]
-    profile.output_columns = list(profile.columns)
+        frame = plan.union.fn([branch_frame for _, branch_frame in branches], **(plan.union.kwargs or {}))
+        calibration.table_cardinality = sum(branch.output_rows() for branch, _ in branches)
+    calibration.sample_size, calibration.columns = len(frame), [str(col) for col in frame.columns]
+    calibration.output_columns = list(calibration.columns)
     most_rows = len(frame)
     # Rows reaching each operator at execution if the plan ran as written.
-    expected = float(profile.table_size)
+    expected = float(calibration.table_cardinality)
 
-    for position, stage in enumerate(stages):
-        node, result, rows = stage.node, profile.stages[position], len(frame)
-        if stage.kind == Kind.TERMINAL or (stage.kind == Kind.OPAQUE and not isinstance(node, PandasOpNode)):
-            return profile, None, inputs
+    for position, op in enumerate(ops):
+        node, result, rows = op.node, calibration.operators[position], len(frame)
+        if op.kind == Kind.TERMINAL or (op.kind == Kind.OPAQUE and not isinstance(node, PandasOpNode)):
+            return calibration, None, inputs
         try:
-            filter_frame = _filter_frame(stage.reads, frame, inputs)
-            if len(filter_frame if stage.kind == Kind.FILTER else frame) == 0:
+            filter_frame = _filter_frame(op.reads, frame, inputs)
+            if len(filter_frame if op.kind == Kind.FILTER else frame) == 0:
                 raise ValueError("no sample row reaches it")
-            if stage.kind == Kind.FILTER:
+            if op.kind == Kind.FILTER:
                 assert isinstance(node, SemFilterNode)
-                result = _profile_filter(node, filter_frame, metric)
-            elif stage.kind == Kind.PANDAS_FILTER:
-                result.keep = len(node(frame)) / rows
-            elif stage.kind == Kind.WHOLE_TABLE:
-                if stage.out_rows is not None:
-                    result.keep = min(1.0, stage.out_rows / expected) if expected > 0 else 1.0
+                result = _calibrate_filter(node, filter_frame, metric)
+            elif op.kind == Kind.PANDAS_FILTER:
+                result.selectivity = len(node(frame)) / rows
+            elif op.kind == Kind.WHOLE_TABLE:
+                if op.out_rows is not None:
+                    result.selectivity = min(1.0, op.out_rows / expected) if expected > 0 else 1.0
                 elif isinstance(node, PandasOpNode):
-                    result.keep = len(node(frame)) / rows
-            elif stage.kind == Kind.JOIN:
-                assert stage.right is not None
-                right, right_frame, right_inputs = profile_chain(stage.right, sampling)
+                    result.selectivity = len(node(frame)) / rows
+            elif op.kind == Kind.JOIN:
+                assert op.right is not None
+                right, right_frame, right_inputs = calibrate_plan(op.right, sampling)
                 if right_frame is None or len(right_frame) == 0:
-                    raise ValueError("its right input could not be profiled")
+                    raise ValueError("its right input could not be calibrated")
                 if isinstance(node, SemJoinNode):
                     new_rows = (
-                        not _runs_as_profiled(chain, stages[:position]),
-                        not _runs_as_profiled(stage.right, stage.right.stages),
+                        not _runs_as_calibrated(plan, ops[:position]),
+                        not _runs_as_calibrated(op.right, op.right.ops),
                     )
-                    result, joined = _profile_sem_join(node, frame, right_frame, sampling, new_rows)
+                    result, joined = _calibrate_sem_join(node, frame, right_frame, sampling, new_rows)
                 else:
-                    result, joined = _profile_merge(stage, frame, right_frame)
+                    result, joined = _calibrate_merge(op, frame, right_frame)
                 result.right = right
                 given = set(frame.columns) | set(right_frame.columns)
                 result.writes = [str(c) for c in joined.columns if c not in given]
@@ -560,14 +562,14 @@ def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFra
                 inputs += right_inputs + [frame, right_frame]
                 frame = joined
                 expected *= right.output_rows()
-            elif stage.kind == Kind.EXPAND:
+            elif op.kind == Kind.EXPAND:
                 out, result.cost = costs.measure(metric, node, "rm", None, rows, lambda: node(frame, sampling.resolve))
-                result.keep = len(out) / rows
+                result.selectivity = len(out) / rows
                 result.writes = [str(c) for c in out.columns if c not in frame.columns]
                 result.removes = [str(c) for c in frame.columns if c not in out.columns]
                 inputs.append(frame)
                 frame = out
-            elif stage.runs_on_sample:
+            elif op.runs_on_sample:
                 out, result.cost = costs.measure(
                     metric, node, _role(node), lotus.settings.lm, rows, lambda: node(frame)
                 )
@@ -581,30 +583,30 @@ def profile_chain(chain: Chain, sampling: Sampling) -> tuple[Profile, pd.DataFra
                 result.cost = costs.declared(metric, node, "rm")
         except Exception as error:
             lotus.logger.warning(
-                f"MooseOptimizer: could not profile {node.signature()} ({error}); "
+                f"MooseOptimizer: could not calibrate {node.signature()} ({error}); "
                 "it and the operators after it stay as written."
             )
-            return profile, None, inputs
+            return calibration, None, inputs
         if len(frame) > most_rows:
             frame = frame.sample(n=most_rows, random_state=sampling.seed)
-        expected *= result.keep
-        profile.stages[position] = result
-        profile.tail_start = position + 1
-        profile.output_columns = [str(col) for col in frame.columns]
-        stage.writes |= set(result.writes)
-        stage.removes |= set(result.removes)
+        expected *= result.selectivity
+        calibration.operators[position] = result
+        calibration.tail_start = position + 1
+        calibration.output_columns = [str(col) for col in frame.columns]
+        op.writes |= set(result.writes)
+        op.removes |= set(result.removes)
 
-    return profile, frame, inputs
+    return calibration, frame, inputs
 
 
-def profile_pipeline(chain: Chain, sampling: Sampling) -> Profile:
-    """Profile a whole pipeline on its calibration samples."""
+def calibrate_pipeline(plan: LogicalPlan, sampling: Sampling) -> Calibration:
+    """Calibrate a whole pipeline on its calibration samples."""
     if lotus.settings.lm is None:
         raise ValueError("MooseOptimizer needs an oracle: configure one with lotus.settings.configure(lm=...)")
     if isinstance(lotus.settings.helper_lm, EarlyExitProxy):
         check_early_exit_settings()
     with lotus.settings.context(enable_cache=False):
-        profile = profile_chain(chain, sampling)[0]
-    if profile.sample_size == 0 and chain.union is None:
-        raise ValueError("train_data has no rows to profile on")
-    return profile
+        calibration = calibrate_plan(plan, sampling)[0]
+    if calibration.sample_size == 0 and plan.union is None:
+        raise ValueError("train_data has no rows to calibrate on")
+    return calibration

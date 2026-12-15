@@ -1,4 +1,4 @@
-"""Certified operating-point menus and the budget DP that picks one point per operator.
+"""Certified candidate implementations of each operator and the budget DP that picks one per operator.
 
 Thresholds follow Lotus's cascade rule: a row is accepted at ``score >= pos_threshold``,
 otherwise rejected at ``score <= neg_threshold``, otherwise sent to the oracle. A NaN score
@@ -15,11 +15,9 @@ from typing import Sequence
 import numpy as np
 from scipy.special import betaincinv
 
-from .types import AccuracyTarget, Allocation, Key, Menus, OperatingPoint, ThresholdSweeps
+from .types import AccuracyTarget, Implementation, Implementations, Key, Solution, ThresholdSweeps
 
 EPS_DOMINATION = 1e-12
-#: Fewest rows a resume batch is priced at, however few rows a band escalates.
-RESUME_OCCUPANCY_FLOOR = 1.0
 
 
 # --------------------------------------------------------------------------- #
@@ -87,72 +85,23 @@ def build_threshold_sweeps(scores: np.ndarray, oracle_keep: np.ndarray) -> Thres
 
 
 # --------------------------------------------------------------------------- #
-# Point pricing
+# Cost of an implementation
 # --------------------------------------------------------------------------- #
 
 
 @dataclass(frozen=True)
-class LinearPricing:
-    """Proxy on every row plus oracle on the share of rows the band sends to it."""
+class CascadeCost:
+    """Proxy on every row plus oracle on the share of rows the proxy leaves uncertain."""
 
     c_proxy: float
     c_oracle: float
 
-    def costs(self, lo_rank: np.ndarray, up_rank: np.ndarray, unsure: np.ndarray, scored: int) -> np.ndarray:
-        return self.c_proxy + self.c_oracle * np.clip(unsure, 0.0, None)
-
-
-@dataclass(frozen=True)
-class RowWeightedPricing:
-    """Measured per-row pricing: full prefix plus the summed suffix cost of the band rows.
-
-    ``sorted_suffix`` holds each row's oracle-side cost in ``ThresholdSweeps.sorted_row_positions``
-    order, so the rows from ``scored`` on are the NaN-score ones, which every band includes.
-
-    ``resume_fixed_batch_s`` is the cost one resume request pays whatever its size. A narrower band
-    escalates fewer rows, so its resume batches carry fewer rows and each of them pays a larger
-    share of that constant; leaving it at zero prices the band by its per-row marginal alone.
-    """
-
-    prefix_total: float
-    sorted_suffix: np.ndarray
-    sample_size: int
-    resume_fixed_batch_s: float = 0.0
-    resume_batch_cap: float = 0.0
-    resume_rows_per_pass: float = 0.0
-    occupancy_floor: float = RESUME_OCCUPANCY_FLOOR
-
-    def costs(self, lo_rank: np.ndarray, up_rank: np.ndarray, unsure: np.ndarray, scored: int) -> np.ndarray:
-        lo, up = np.broadcast_arrays(
-            np.clip(np.asarray(lo_rank, dtype=np.int64), 0, self.sample_size),
-            np.clip(np.asarray(up_rank, dtype=np.int64), 0, self.sample_size),
-        )
-        always = self.sorted_suffix[scored:]
-        totals: dict[tuple[int, int], float] = {}
-        band = np.empty(lo.shape, dtype=np.float64)
-        for index in np.ndindex(lo.shape):
-            span = (int(lo[index]), int(up[index]))
-            if span not in totals:
-                totals[span] = float(self.sorted_suffix[span[0] : span[1]].sum())
-            band[index] = totals[span]
-        band = np.clip(band + float(always.sum()), 0.0, None)
-        return (self.prefix_total + band + self._fixed(up - lo + always.size)) / float(self.sample_size)
-
-    def _fixed(self, escalated: np.ndarray) -> np.ndarray:
-        """Total per-batch resume cost the band pays, at the occupancy its escalated share fills."""
-        if self.resume_fixed_batch_s <= 0.0 or self.resume_batch_cap <= 0.0:
-            return np.zeros(escalated.shape, dtype=np.float64)
-        rows = np.clip(np.asarray(escalated, dtype=np.float64), 0.0, None)
-        fraction = rows / float(max(self.sample_size, 1))
-        occupancy = np.minimum(
-            self.resume_batch_cap,
-            np.maximum(self.occupancy_floor, fraction * self.resume_rows_per_pass),
-        )
-        return rows * self.resume_fixed_batch_s / occupancy
+    def costs(self, uncertain: np.ndarray) -> np.ndarray:
+        return self.c_proxy + self.c_oracle * np.clip(uncertain, 0.0, None)
 
 
 # --------------------------------------------------------------------------- #
-# Menus
+# Candidate implementations
 # --------------------------------------------------------------------------- #
 
 
@@ -170,12 +119,12 @@ def thin_levels(levels: list[tuple[float, float]], max_axis: int) -> list[tuple[
     return out
 
 
-def pareto_filter(points: Sequence[OperatingPoint]) -> list[OperatingPoint]:
-    """Keep points not dominated in ``(b_pi, b_rho, r, s)`` (all minimized)."""
-    if len(points) <= 1:
-        return list(points)
-    objectives = np.array([[p.b_pi, p.b_rho, p.r, p.s] for p in points], dtype=np.float64)
-    return [p for p, k in zip(points, _pareto_mask_exact(objectives)) if k]
+def pareto_filter(implementations: Sequence[Implementation]) -> list[Implementation]:
+    """Keep implementations not dominated in ``(b_pi, b_rho, cost, selectivity)`` (all minimized)."""
+    if len(implementations) <= 1:
+        return list(implementations)
+    objectives = np.array([[p.b_pi, p.b_rho, p.cost, p.selectivity] for p in implementations], dtype=np.float64)
+    return [p for p, k in zip(implementations, _pareto_mask_exact(objectives)) if k]
 
 
 def _pareto_mask_exact(objectives: np.ndarray) -> np.ndarray:
@@ -198,23 +147,23 @@ def _pareto_mask_exact(objectives: np.ndarray) -> np.ndarray:
     return keep
 
 
-def operating_point_menu(
+def candidate_implementations(
     sweeps: ThresholdSweeps,
     c_proxy: float,
     c_oracle: float,
     precision_confidence: float,
     recall_confidence: float,
     max_axis: int = 64,
-    proxy_impl_id: str | None = None,
+    proxy: str | None = None,
     family_size: float = 1,
     include_pure_oracle: bool = True,
-    pricing: LinearPricing | RowWeightedPricing | None = None,
-    layer_candidate: int | None = None,
-) -> list[OperatingPoint]:
-    """Operating points over the threshold grid, priced and Clopper-Pearson certified.
+    cost_function: CascadeCost | None = None,
+    exit_layer: int | None = None,
+) -> list[Implementation]:
+    """An operator's implementations over one proxy's threshold grid, priced and Clopper-Pearson certified.
 
     The error rate of each axis is split over its threshold grid and over the ``family_size``
-    candidate proxies whose menus are merged for the operator.
+    candidate proxies of the operator.
     """
     n = sweeps.sample_size
     if n <= 0:
@@ -222,19 +171,19 @@ def operating_point_menu(
     full, suffix = sweeps.sorted_scores, sweeps.suffix_keep
     scored = int(full.size)
     total_oracle = int(sweeps.total_oracle)
-    # Rows with a NaN score are sent to the oracle at every point.
+    # Rows with a NaN score are sent to the oracle by every implementation.
     unscored = n - scored
     unscored_pos = total_oracle - int(suffix[0])
-    if pricing is None:
-        pricing = LinearPricing(float(c_proxy), float(c_oracle))
+    if cost_function is None:
+        cost_function = CascadeCost(float(c_proxy), float(c_oracle))
 
-    points: list[OperatingPoint] = []
+    candidates: list[Implementation] = []
     grid = np.unique(full)
     if grid.size:
         # ``pos = grid[j + 1]`` accepts exactly the rows scoring above ``grid[j]``, so the accepted
         # sets are those of a strict comparison at every observed score; ``inf`` accepts none.
         pos_grid = np.append(grid[1:], np.inf)
-        # A weighted Bonferroni split may hand a menu a fractional family.
+        # A weighted Bonferroni split may hand a proxy a fractional family.
         fam = max(1.0, float(family_size))
         alpha_prec = (1.0 - float(precision_confidence)) / (pos_grid.size * fam)
         alpha_rec = (1.0 - float(recall_confidence)) / ((grid.size + 1) * fam)
@@ -262,120 +211,122 @@ def operating_point_menu(
 
         up_rank = accept_rank(full, t_pos)[None, :]
         lo_rank = reject_rank(full, t_neg)[:, None]
-        # A row cannot be both accepted and rejected: ``neg < pos`` on every point.
+        # A row cannot be both accepted and rejected: ``neg < pos`` always.
         legal = t_pos[None, :] > t_neg[:, None]
 
-        unsure = (up_rank - lo_rank + unscored) / float(n)
+        uncertain = (up_rank - lo_rank + unscored) / float(n)
         band = suffix[lo_rank] - suffix[up_rank] + unscored_pos
         selectivity = np.clip((scored - up_rank + np.clip(band, 0, None)) / float(n), 0.0, 1.0)
-        cost = pricing.costs(lo_rank, up_rank, unsure, scored)
+        cost = cost_function.costs(uncertain)
         if np.any(legal & (~np.isfinite(cost) | (cost < 0.0))):
-            raise RuntimeError("operating-point pricing produced an invalid cost")
+            raise RuntimeError("an implementation was priced at an invalid cost")
 
         with np.errstate(divide="ignore"):
             b_pi = np.where(pi_axis > 0.0, -np.log(np.where(pi_axis > 0.0, pi_axis, 1.0)), np.inf)
             b_rho = np.where(rho_axis > 0.0, -np.log(np.where(rho_axis > 0.0, rho_axis, 1.0)), np.inf)
 
-        points = [
-            OperatingPoint(
+        candidates = [
+            Implementation(
                 pi=float(pi_axis[c]),
                 rho=float(rho_axis[r]),
-                r=float(cost[r, c]),
-                s=float(selectivity[r, c]),
+                cost=float(cost[r, c]),
+                selectivity=float(selectivity[r, c]),
                 b_pi=float(b_pi[c]),
                 b_rho=float(b_rho[r]),
                 neg_threshold=float(t_neg[r]),
                 pos_threshold=float(t_pos[c]),
-                proxy_impl_id=proxy_impl_id,
-                layer_candidate=layer_candidate,
-                unsure_fraction=float(max(0.0, unsure[r, c])),
+                proxy=proxy,
+                exit_layer=exit_layer,
+                uncertain_fraction=float(max(0.0, uncertain[r, c])),
             )
             for r, c in zip(*np.nonzero(legal))
         ]
     if include_pure_oracle:
-        points.append(
+        candidates.append(
             replace(
-                fixed_stage_operating_point(c_oracle, None),
-                s=float(min(1.0, max(0.0, total_oracle / float(n)))),
-                proxy_impl_id=proxy_impl_id,
-                layer_candidate=layer_candidate,
+                oracle_implementation(c_oracle, None),
+                selectivity=float(min(1.0, max(0.0, total_oracle / float(n)))),
+                proxy=proxy,
+                exit_layer=exit_layer,
             )
         )
-    return pareto_filter(points)
+    return pareto_filter(candidates)
 
 
-def fixed_stage_operating_point(c_oracle: float, oracle_keep: np.ndarray | None) -> OperatingPoint:
-    """Accuracy-neutral point for a stage deployed as pure oracle."""
-    s = 1.0
+def oracle_implementation(c_oracle: float, oracle_keep: np.ndarray | None) -> Implementation:
+    """The implementation that runs the oracle on every row: exact, at the oracle's cost."""
+    selectivity = 1.0
     if oracle_keep is not None and np.asarray(oracle_keep).size > 0:
-        s = float(np.asarray(oracle_keep, dtype=float).mean())
-        if not math.isfinite(s):
-            s = 1.0
-    return OperatingPoint(
+        selectivity = float(np.asarray(oracle_keep, dtype=float).mean())
+        if not math.isfinite(selectivity):
+            selectivity = 1.0
+    return Implementation(
         pi=1.0,
         rho=1.0,
-        r=float(c_oracle),
-        s=float(min(1.0, max(0.0, s))),
+        cost=float(c_oracle),
+        selectivity=float(min(1.0, max(0.0, selectivity))),
         b_pi=0.0,
         b_rho=0.0,
         neg_threshold=-math.inf,
         pos_threshold=math.inf,
         pure_oracle=True,
-        unsure_fraction=1.0,
+        uncertain_fraction=1.0,
     )
 
 
 # --------------------------------------------------------------------------- #
-# Cascade cost over executed stages and legal orders
+# Cascade cost over executed operators and legal orders
 # --------------------------------------------------------------------------- #
 
 
 def dependency_predecessors(
-    num_steps: int, dependencies: Sequence[AbstractSet[int]] | None = None
+    num_operators: int, dependencies: Sequence[AbstractSet[int]] | None = None
 ) -> tuple[frozenset[int], ...]:
-    """Validate a topological precedence DAG; ``None`` means a serial chain."""
-    if num_steps < 0:
-        raise ValueError(f"num_steps must be non-negative, got {num_steps}")
+    """Validate a topological precedence DAG; ``None`` means a serial order."""
+    if num_operators < 0:
+        raise ValueError(f"num_operators must be non-negative, got {num_operators}")
     if dependencies is None:
-        return tuple(frozenset({i - 1}) if i else frozenset() for i in range(num_steps))
+        return tuple(frozenset({i - 1}) if i else frozenset() for i in range(num_operators))
     raw = list(dependencies)
-    if not raw and num_steps <= 1:
-        return tuple(frozenset() for _ in range(num_steps))
-    if len(raw) != num_steps:
-        raise ValueError(f"dependency metadata needs one predecessor set per stage; got {len(raw)} for {num_steps}")
+    if not raw and num_operators <= 1:
+        return tuple(frozenset() for _ in range(num_operators))
+    if len(raw) != num_operators:
+        raise ValueError(
+            f"dependency metadata needs one predecessor set per operator; got {len(raw)} for {num_operators}"
+        )
     out: list[frozenset[int]] = []
     for i, predecessors_raw in enumerate(raw):
         values = list(predecessors_raw)
         if any(isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) for v in values):
-            raise ValueError(f"dependency metadata must contain integer indexes; step {i}: {values!r}")
+            raise ValueError(f"dependency metadata must contain integer indexes; operator {i}: {values!r}")
         predecessors = {int(v) for v in values}
         invalid = sorted(v for v in predecessors if v < 0 or v >= i)
         if invalid:
-            raise ValueError(f"dependency metadata must be topologically ordered: step {i} has {invalid}")
+            raise ValueError(f"dependency metadata must be topologically ordered: operator {i} has {invalid}")
         out.append(frozenset(predecessors))
     return tuple(out)
 
 
-def ordered_cascade_cost(points: Sequence[OperatingPoint], order: Sequence[int]) -> float:
-    """Cost of executing ``points`` in ``order``, each priced on the rows reaching it."""
-    if len(order) != len(points) or set(order) != set(range(len(points))):
-        raise ValueError(f"order must contain every point index once; got {list(order)!r}")
+def ordered_cascade_cost(implementations: Sequence[Implementation], order: Sequence[int]) -> float:
+    """Cost of executing ``implementations`` in ``order``, each priced on the rows reaching it."""
+    if len(order) != len(implementations) or set(order) != set(range(len(implementations))):
+        raise ValueError(f"order must contain every operator index once; got {list(order)!r}")
     cost = 0.0
     rows_reaching = 1.0
     for index in order:
-        op = points[index]
-        cost += rows_reaching * op.r
-        rows_reaching *= op.s
+        op = implementations[index]
+        cost += rows_reaching * op.cost
+        rows_reaching *= op.selectivity
     return cost
 
 
 def minimum_topological_solution(
-    points: Sequence[OperatingPoint], predecessors: Sequence[AbstractSet[int]]
+    implementations: Sequence[Implementation], predecessors: Sequence[AbstractSet[int]]
 ) -> tuple[float, tuple[int, ...]]:
-    """``V(S)=min_i[r_i + s_i*V(S u {i})]`` over legal orders, with the winning order."""
-    m = len(points)
+    """``V(S)=min_i[cost_i + selectivity_i*V(S u {i})]`` over legal orders, with the winning order."""
+    m = len(implementations)
     if len(predecessors) != m:
-        raise ValueError("cost requires one predecessor set per operating point")
+        raise ValueError("cost requires one predecessor set per implementation")
     masks = _predecessor_masks(predecessors)
     full_mask = (1 << m) - 1
     choices: dict[int, int] = {}
@@ -388,11 +339,11 @@ def minimum_topological_solution(
         if cached is not None:
             return cached
         best = float("inf")
-        for i, op in enumerate(points):
+        for i, op in enumerate(implementations):
             bit = 1 << i
             if covered & bit or masks[i] & ~covered:
                 continue
-            candidate = op.r + op.s * _cost(covered | bit)
+            candidate = op.cost + op.selectivity * _cost(covered | bit)
             if candidate < best:
                 best = candidate
                 choices[covered] = i
@@ -411,10 +362,12 @@ def minimum_topological_solution(
     return result, tuple(order)
 
 
-def cascade_cost(points: Sequence[OperatingPoint], dependencies: Sequence[AbstractSet[int]] | None = None) -> float:
-    """Minimum cascade cost of one point per stage over the legal orders."""
-    predecessors = dependency_predecessors(len(points), dependencies)
-    return minimum_topological_solution(points, predecessors)[0]
+def cascade_cost(
+    implementations: Sequence[Implementation], dependencies: Sequence[AbstractSet[int]] | None = None
+) -> float:
+    """Minimum cascade cost of one implementation per operator over the legal orders."""
+    predecessors = dependency_predecessors(len(implementations), dependencies)
+    return minimum_topological_solution(implementations, predecessors)[0]
 
 
 # --------------------------------------------------------------------------- #
@@ -423,7 +376,7 @@ def cascade_cost(points: Sequence[OperatingPoint], dependencies: Sequence[Abstra
 
 
 def meets_target(prod: float, target: float) -> bool:
-    """Whether a product of per-stage rates clears a pipeline target."""
+    """Whether a product of per-operator rates clears a pipeline target."""
     if target <= 0.0:
         return True
     if prod <= 0.0:
@@ -443,8 +396,8 @@ def _p_each(target_p: float, m: int) -> float:
     return min(1.0, float(target_p) ** (1.0 / m)) if m > 0 else 1.0
 
 
-def stage_probabilities(keys: Sequence[Key], selectable: Sequence[Key] | None, target_p: float) -> dict[Key, float]:
-    """Split the probability obligation over the selectable stages; a fixed stage carries 1.0."""
+def operator_confidences(keys: Sequence[Key], selectable: Sequence[Key] | None, target_p: float) -> dict[Key, float]:
+    """Split the confidence over the operators the optimizer chooses for; any other operator carries 1.0."""
     if selectable is None:
         return {k: _p_each(target_p, len(keys)) for k in keys}
     chosen = set(selectable)
@@ -493,25 +446,25 @@ class SolveConfig:
 
 
 @dataclass(frozen=True)
-class DiscreteProblem:
-    """One query's menus plus its precedence DAG."""
+class OptimizationProblem:
+    """One query's candidate implementations per operator plus its precedence DAG."""
 
-    menus: Menus
+    implementations: Implementations
     dependencies: Sequence[AbstractSet[int]] | None = None
     keys: tuple[Key, ...] = ()
-    #: Stages the optimizer actually chooses among; ``None`` means every stage.
+    #: Operators the optimizer chooses an implementation for; ``None`` means every operator.
     selectable: tuple[Key, ...] | None = None
 
-    def stage_keys(self) -> list[Key]:
-        return list(self.keys) if self.keys else list(self.menus.keys())
+    def operator_keys(self) -> list[Key]:
+        return list(self.keys) if self.keys else list(self.implementations.keys())
 
 
 Target = tuple[float, float, float]
-StageArray = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int]]
+OperatorArray = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int]]
 
 
-def _stage_arrays(
-    menus: Menus,
+def _operator_arrays(
+    implementations: Implementations,
     keys: Sequence[Key],
     mode_pi: str,
     mode_rho: str,
@@ -520,77 +473,80 @@ def _stage_arrays(
     k_buckets: int,
     cap_pi: int,
     cap_rho: int,
-) -> list[StageArray] | None:
-    """Bucketed, dominance-pruned (r, s) arrays per stage, or ``None`` if a stage has no point in budget."""
-    stages = []
+) -> list[OperatorArray] | None:
+    """Bucketed, dominance-pruned (cost, selectivity) arrays per operator.
+
+    ``None`` if an operator has no implementation in budget.
+    """
+    arrays = []
     for key in keys:
-        points = menus[key]
-        bpi = _bucket_array(np.array([p.b_pi for p in points], dtype=np.float64), mode_pi, budget_pi, k_buckets)
-        brho = _bucket_array(np.array([p.b_rho for p in points], dtype=np.float64), mode_rho, budget_rho, k_buckets)
-        r = np.array([p.r for p in points], dtype=np.float64)
-        s = np.array([p.s for p in points], dtype=np.float64)
+        candidates = implementations[key]
+        bpi = _bucket_array(np.array([p.b_pi for p in candidates], dtype=np.float64), mode_pi, budget_pi, k_buckets)
+        brho = _bucket_array(np.array([p.b_rho for p in candidates], dtype=np.float64), mode_rho, budget_rho, k_buckets)
+        cost = np.array([p.cost for p in candidates], dtype=np.float64)
+        selectivity = np.array([p.selectivity for p in candidates], dtype=np.float64)
         index = np.nonzero((bpi <= cap_pi) & (brho <= cap_rho))[0]
         if index.size == 0:
             return None
-        bpi, brho, r, s = bpi[index], brho[index], r[index], s[index]
-        keep = _bucket_skyline(bpi, brho, r, s)
-        stages.append((bpi[keep], brho[keep], r[keep], s[keep], [int(i) for i in index[keep]]))
-    return stages
+        bpi, brho, cost, selectivity = bpi[index], brho[index], cost[index], selectivity[index]
+        keep = _bucket_skyline(bpi, brho, cost, selectivity)
+        arrays.append((bpi[keep], brho[keep], cost[keep], selectivity[keep], [int(i) for i in index[keep]]))
+    return arrays
 
 
-def _bucket_skyline(bpi: np.ndarray, brho: np.ndarray, r: np.ndarray, s: np.ndarray) -> np.ndarray:
-    """Indexes of the (r, s) skyline within each (b_pi, b_rho) bucket."""
+def _bucket_skyline(bpi: np.ndarray, brho: np.ndarray, cost: np.ndarray, selectivity: np.ndarray) -> np.ndarray:
+    """Indexes of the (cost, selectivity) skyline within each (b_pi, b_rho) bucket."""
     keys = bpi.astype(np.int64) * (brho.max(initial=0) + 2) + brho.astype(np.int64)
-    order = np.lexsort((np.arange(r.size), s, r, keys))
+    order = np.lexsort((np.arange(cost.size), selectivity, cost, keys))
     keep: list[int] = []
     current_key = None
-    best_s = np.inf
+    best = np.inf
     for idx in order:
         if keys[idx] != current_key:
             current_key = keys[idx]
-            best_s = np.inf
-        if s[idx] < best_s:
-            best_s = s[idx]
+            best = np.inf
+        if selectivity[idx] < best:
+            best = selectivity[idx]
             keep.append(int(idx))
     return np.sort(np.array(keep, dtype=np.int64))
 
 
-def _products_meet(points: Sequence[OperatingPoint], target: Target) -> bool:
-    """Whether the points' precision and recall products clear the pipeline targets."""
-    return meets_target(math.prod(p.pi for p in points), target[0]) and meets_target(
-        math.prod(p.rho for p in points), target[1]
+def _products_meet(implementations: Sequence[Implementation], target: Target) -> bool:
+    """Whether the implementations' precision and recall products clear the pipeline targets."""
+    return meets_target(math.prod(p.pi for p in implementations), target[0]) and meets_target(
+        math.prod(p.rho for p in implementations), target[1]
     )
 
 
-def _allocation(
-    problem: DiscreteProblem,
+def _solution(
+    problem: OptimizationProblem,
     keys: Sequence[Key],
-    chosen: dict[Key, OperatingPoint],
+    chosen: dict[Key, Implementation],
     target_p: float,
     predecessors: Sequence[AbstractSet[int]],
     solver: str,
-) -> Allocation:
-    """The chosen points in their cheapest legal order."""
+) -> Solution:
+    """The chosen implementations in their cheapest legal order."""
     cost, order = minimum_topological_solution([chosen[k] for k in keys], predecessors)
-    probability = stage_probabilities(keys, problem.selectable, target_p)
-    targets = {k: AccuracyTarget(chosen[k].pi, chosen[k].rho, probability[k]) for k in keys}
-    return Allocation(targets, cost, chosen, tuple(keys[i] for i in order), solver)
+    confidence = operator_confidences(keys, problem.selectable, target_p)
+    targets = {k: AccuracyTarget(chosen[k].pi, chosen[k].rho, confidence[k]) for k in keys}
+    return Solution(targets, cost, chosen, tuple(keys[i] for i in order), solver)
 
 
-def solve_budget_dp(problem: DiscreteProblem, target: Target, cfg: SolveConfig = SolveConfig()) -> Allocation | None:
+def solve_budget_dp(problem: OptimizationProblem, target: Target, cfg: SolveConfig = SolveConfig()) -> Solution | None:
     """Backward DP over quantized ``(b_pi, b_rho)`` budgets in the fixed pipeline order."""
     target_pi, target_rho, target_p = target
-    keys = problem.stage_keys()
-    if not keys or any(not problem.menus[k] for k in keys):
+    keys = problem.operator_keys()
+    if not keys or any(not problem.implementations[k] for k in keys):
         return None
     k_buckets = int(cfg.k_buckets)
     mode_pi, mode_rho = _axis_mode(target_pi), _axis_mode(target_rho)
     budget_pi = -math.log(target_pi) if mode_pi == "budget" else 0.0
     budget_rho = -math.log(target_rho) if mode_rho == "budget" else 0.0
-    stages = _stage_arrays(
-        problem.menus, keys, mode_pi, mode_rho, budget_pi, budget_rho, k_buckets, k_buckets, k_buckets
+    arrays = _operator_arrays(
+        problem.implementations, keys, mode_pi, mode_rho, budget_pi, budget_rho, k_buckets, k_buckets, k_buckets
     )
-    if stages is None:
+    if arrays is None:
         return None
 
     m = len(keys)
@@ -598,12 +554,12 @@ def solve_budget_dp(problem: DiscreteProblem, target: Target, cfg: SolveConfig =
     cost_next = np.zeros((side, side), dtype=np.float64)
     choices: list[np.ndarray] = [np.empty(0, dtype=np.int64)] * m
     for i in range(m - 1, -1, -1):
-        bpi, brho, r, s, _ = stages[i]
+        bpi, brho, cost, selectivity, _ = arrays[i]
         current = np.full((side, side), np.inf, dtype=np.float64)
         pick = np.full((side, side), -1, dtype=np.int64)
-        for j in range(r.size):
+        for j in range(cost.size):
             bp, br = int(bpi[j]), int(brho[j])
-            candidate = r[j] + s[j] * cost_next[: side - bp, : side - br]
+            candidate = cost[j] + selectivity[j] * cost_next[: side - bp, : side - br]
             view = current[bp:, br:]
             better = candidate < view
             view[better] = candidate[better]
@@ -613,28 +569,28 @@ def solve_budget_dp(problem: DiscreteProblem, target: Target, cfg: SolveConfig =
 
     if not math.isfinite(cost_next[k_buckets, k_buckets]):
         return None
-    chosen: dict[Key, OperatingPoint] = {}
+    chosen: dict[Key, Implementation] = {}
     remaining_pi, remaining_rho = k_buckets, k_buckets
     for i in range(m):
         j = int(choices[i][remaining_pi, remaining_rho])
         if j < 0:
             return None
-        bpi, brho, _, _, index = stages[i]
-        chosen[keys[i]] = problem.menus[keys[i]][index[j]]
+        bpi, brho, _, _, index = arrays[i]
+        chosen[keys[i]] = problem.implementations[keys[i]][index[j]]
         remaining_pi -= int(bpi[j])
         remaining_rho -= int(brho[j])
     if not _products_meet([chosen[k] for k in keys], target):
         return None
-    return _allocation(problem, keys, chosen, target_p, dependency_predecessors(m), "budget_dp")
+    return _solution(problem, keys, chosen, target_p, dependency_predecessors(m), "dp")
 
 
 def solve_dag_budget_dp(
-    problem: DiscreteProblem, target: Target, cfg: SolveConfig = SolveConfig()
-) -> Allocation | None:
-    """Subset x quantized-budget DP that jointly picks points and a legal order."""
+    problem: OptimizationProblem, target: Target, cfg: SolveConfig = SolveConfig()
+) -> Solution | None:
+    """Subset x quantized-budget DP that jointly picks implementations and a legal order."""
     target_pi, target_rho, target_p = target
-    keys = problem.stage_keys()
-    if not keys or any(not problem.menus[k] for k in keys):
+    keys = problem.operator_keys()
+    if not keys or any(not problem.implementations[k] for k in keys):
         return None
     m = len(keys)
     k_buckets = int(cfg.k_buckets)
@@ -648,8 +604,10 @@ def solve_dag_budget_dp(
     cap_rho = k_buckets if mode_rho == "budget" else 0
     if (1 << m) * (cap_pi + 1) * (cap_rho + 1) > int(cfg.max_theoretical_states):
         return None
-    stages = _stage_arrays(problem.menus, keys, mode_pi, mode_rho, budget_pi, budget_rho, k_buckets, cap_pi, cap_rho)
-    if stages is None:
+    arrays = _operator_arrays(
+        problem.implementations, keys, mode_pi, mode_rho, budget_pi, budget_rho, k_buckets, cap_pi, cap_rho
+    )
+    if arrays is None:
         return None
 
     masks = _predecessor_masks(predecessors)
@@ -659,8 +617,8 @@ def solve_dag_budget_dp(
     picks: dict[int, tuple[np.ndarray, np.ndarray]] = {}
     for covered in sorted(range(full_mask), key=lambda mask: -bin(mask).count("1")):
         current = np.full(shape, np.inf, dtype=np.float64)
-        pick_stage = np.full(shape, -1, dtype=np.int64)
-        pick_point = np.full(shape, -1, dtype=np.int64)
+        pick_operator = np.full(shape, -1, dtype=np.int64)
+        pick_implementation = np.full(shape, -1, dtype=np.int64)
         for i in range(m):
             bit = 1 << i
             if covered & bit or masks[i] & ~covered:
@@ -668,59 +626,59 @@ def solve_dag_budget_dp(
             tail = values.get(covered | bit)
             if tail is None:
                 continue
-            bpi, brho, r, s, _ = stages[i]
-            for j in range(r.size):
+            bpi, brho, cost, selectivity, _ = arrays[i]
+            for j in range(cost.size):
                 bp, br = int(bpi[j]), int(brho[j])
-                candidate = r[j] + s[j] * tail[: shape[0] - bp, : shape[1] - br]
+                candidate = cost[j] + selectivity[j] * tail[: shape[0] - bp, : shape[1] - br]
                 view = current[bp:, br:]
                 better = candidate < view
                 view[better] = candidate[better]
-                pick_stage[bp:, br:][better] = i
-                pick_point[bp:, br:][better] = j
+                pick_operator[bp:, br:][better] = i
+                pick_implementation[bp:, br:][better] = j
         values[covered] = current
-        picks[covered] = (pick_stage, pick_point)
+        picks[covered] = (pick_operator, pick_implementation)
 
     if not math.isfinite(values[0][cap_pi, cap_rho]):
         return None
-    chosen: dict[Key, OperatingPoint] = {}
+    chosen: dict[Key, Implementation] = {}
     covered = 0
     remaining_pi, remaining_rho = cap_pi, cap_rho
     while covered != full_mask:
-        pick_stage, pick_point = picks[covered]
-        i = int(pick_stage[remaining_pi, remaining_rho])
-        j = int(pick_point[remaining_pi, remaining_rho])
+        pick_operator, pick_implementation = picks[covered]
+        i = int(pick_operator[remaining_pi, remaining_rho])
+        j = int(pick_implementation[remaining_pi, remaining_rho])
         if i < 0 or j < 0:
             return None
-        bpi, brho, _, _, index = stages[i]
-        chosen[keys[i]] = problem.menus[keys[i]][index[j]]
+        bpi, brho, _, _, index = arrays[i]
+        chosen[keys[i]] = problem.implementations[keys[i]][index[j]]
         covered |= 1 << i
         remaining_pi -= int(bpi[j])
         remaining_rho -= int(brho[j])
     if not _products_meet([chosen[k] for k in keys], target):
         return None
-    return _allocation(problem, keys, chosen, target_p, predecessors, "dag_budget_dp")
+    return _solution(problem, keys, chosen, target_p, predecessors, "dp")
 
 
-def structural_fallback_plan(problem: DiscreteProblem, target: Target) -> Allocation | None:
-    """Most accurate point per stage; used when the menus are too large to search."""
-    keys = problem.stage_keys()
-    if not keys or any(not problem.menus[k] for k in keys):
+def structural_fallback_plan(problem: OptimizationProblem, target: Target) -> Solution | None:
+    """Most accurate implementation per operator; used when there are too many candidates to search."""
+    keys = problem.operator_keys()
+    if not keys or any(not problem.implementations[k] for k in keys):
         return None
-    chosen = {k: max(problem.menus[k], key=lambda p: (min(p.pi, p.rho), -p.r)) for k in keys}
+    chosen = {k: max(problem.implementations[k], key=lambda p: (min(p.pi, p.rho), -p.cost)) for k in keys}
     if not _products_meet([chosen[k] for k in keys], target):
         return None
     predecessors = dependency_predecessors(len(keys), problem.dependencies)
-    return _allocation(problem, keys, chosen, target[2], predecessors, "structural")
+    return _solution(problem, keys, chosen, target[2], predecessors, "structural")
 
 
 def _subset_cost_arrays(
-    r: list[np.ndarray], s: list[np.ndarray], predecessors: Sequence[AbstractSet[int]]
+    cost: list[np.ndarray], selectivity: list[np.ndarray], predecessors: Sequence[AbstractSet[int]]
 ) -> np.ndarray:
     """``V(S)`` evaluated over a whole block of candidate combinations."""
-    m = len(r)
+    m = len(cost)
     masks = _predecessor_masks(predecessors)
     full_mask = (1 << m) - 1
-    shape = np.broadcast(*r).shape if m > 1 else r[0].shape
+    shape = np.broadcast(*cost).shape if m > 1 else cost[0].shape
     values: dict[int, np.ndarray] = {full_mask: np.zeros(shape, dtype=np.float64)}
     for covered in sorted(range(full_mask), key=lambda mask: -bin(mask).count("1")):
         best = np.full(shape, np.inf, dtype=np.float64)
@@ -731,53 +689,53 @@ def _subset_cost_arrays(
             tail = values.get(covered | bit)
             if tail is None:
                 continue
-            candidate = r[i] + s[i] * tail
+            candidate = cost[i] + selectivity[i] * tail
             best = np.where(candidate < best, candidate, best)
         values[covered] = best
     return values[0]
 
 
 def _product(columns: Sequence[np.ndarray]) -> np.ndarray:
-    """Broadcast product of one column per stage."""
+    """Broadcast product of one column per operator."""
     out = columns[0]
     for column in columns[1:]:
         out = out * column
     return out
 
 
-def solve_exhaustive(problem: DiscreteProblem, target: Target) -> Allocation | None:
-    """Joint point/order search over every combination that meets the product guarantees."""
+def solve_exhaustive(problem: OptimizationProblem, target: Target) -> Solution | None:
+    """Joint implementation/order search over every combination that meets the product guarantees."""
     target_pi, target_rho, target_p = target
-    keys = problem.stage_keys()
-    if not keys or any(not problem.menus[k] for k in keys):
+    keys = problem.operator_keys()
+    if not keys or any(not problem.implementations[k] for k in keys):
         return None
     m = len(keys)
     predecessors = dependency_predecessors(m, problem.dependencies)
-    menus = [problem.menus[k] for k in keys]
+    per_operator = [problem.implementations[k] for k in keys]
 
-    def _column(values: Sequence[float], stage: int) -> np.ndarray:
+    def _column(values: Sequence[float], op: int) -> np.ndarray:
         shape = [1] * m
-        shape[stage] = len(values)
+        shape[op] = len(values)
         return np.asarray(values, dtype=np.float64).reshape(shape)
 
-    pi_cols = [_column([p.pi for p in menu], i) for i, menu in enumerate(menus)]
-    rho_cols = [_column([p.rho for p in menu], i) for i, menu in enumerate(menus)]
-    r_cols = [_column([p.r for p in menu], i) for i, menu in enumerate(menus)]
-    s_cols = [_column([p.s for p in menu], i) for i, menu in enumerate(menus)]
+    pi_cols = [_column([p.pi for p in candidates], i) for i, candidates in enumerate(per_operator)]
+    rho_cols = [_column([p.rho for p in candidates], i) for i, candidates in enumerate(per_operator)]
+    cost_cols = [_column([p.cost for p in candidates], i) for i, candidates in enumerate(per_operator)]
+    selectivity_cols = [_column([p.selectivity for p in candidates], i) for i, candidates in enumerate(per_operator)]
 
     best_cost = float("inf")
     best_combo: tuple[int, ...] | None = None
-    for outer in range(len(menus[0])):
-        # One point of the first stage at a time, which bounds the size of a block.
-        pi_block, rho_block, r_block, s_block = (
-            [cols[0][outer : outer + 1]] + cols[1:] for cols in (pi_cols, rho_cols, r_cols, s_cols)
+    for outer in range(len(per_operator[0])):
+        # One implementation of the first operator at a time, which bounds the size of a block.
+        pi_block, rho_block, cost_block, selectivity_block = (
+            [cols[0][outer : outer + 1]] + cols[1:] for cols in (pi_cols, rho_cols, cost_cols, selectivity_cols)
         )
         feasible = _meets_target_array(_product(pi_block), target_pi) & _meets_target_array(
             _product(rho_block), target_rho
         )
         if not np.any(feasible):
             continue
-        costs = _subset_cost_arrays(r_block, s_block, predecessors)
+        costs = _subset_cost_arrays(cost_block, selectivity_block, predecessors)
         costs = np.where(np.broadcast_to(feasible, costs.shape), costs, np.inf)
         index = int(np.argmin(costs))
         if costs.flat[index] < best_cost:
@@ -786,29 +744,29 @@ def solve_exhaustive(problem: DiscreteProblem, target: Target) -> Allocation | N
             best_combo = (outer, *combo[1:])
     if best_combo is None or not math.isfinite(best_cost):
         return None
-    plan = {k: menus[i][best_combo[i]] for i, k in enumerate(keys)}
-    return _allocation(problem, keys, plan, target_p, predecessors, "exhaustive")
+    chosen = {k: per_operator[i][best_combo[i]] for i, k in enumerate(keys)}
+    return _solution(problem, keys, chosen, target_p, predecessors, "exhaustive")
 
 
 def solve(
-    problem: DiscreteProblem | Menus,
+    problem: OptimizationProblem | Implementations,
     target: AccuracyTarget | Target,
     cfg: SolveConfig = SolveConfig(),
-) -> Allocation | None:
-    """Solve one (query, target): exhaustive when the menus are small, DP otherwise."""
-    if not isinstance(problem, DiscreteProblem):
-        problem = DiscreteProblem(menus=problem)
+) -> Solution | None:
+    """Solve one (query, target): exhaustive when there are few candidates, DP otherwise."""
+    if not isinstance(problem, OptimizationProblem):
+        problem = OptimizationProblem(implementations=problem)
     if isinstance(target, AccuracyTarget):
-        target = (target.precision, target.recall, target.probability)
+        target = (target.precision, target.recall, target.confidence)
     target = (float(target[0]), float(target[1]), float(target[2]))
-    keys = problem.stage_keys()
-    if not keys or any(not problem.menus[k] for k in keys):
+    keys = problem.operator_keys()
+    if not keys or any(not problem.implementations[k] for k in keys):
         return None
     predecessors = dependency_predecessors(len(keys), problem.dependencies)
-    is_serial_chain = all((not pset if i == 0 else (i - 1) in pset) for i, pset in enumerate(predecessors))
-    total = math.prod(len(problem.menus[key]) for key in keys)
+    is_serial = all((not pset if i == 0 else (i - 1) in pset) for i, pset in enumerate(predecessors))
+    total = math.prod(len(problem.implementations[key]) for key in keys)
     problem = replace(problem, dependencies=predecessors, keys=tuple(keys))
     if total > cfg.exhaustive_cap:
-        dp = solve_budget_dp(problem, target, cfg) if is_serial_chain else solve_dag_budget_dp(problem, target, cfg)
+        dp = solve_budget_dp(problem, target, cfg) if is_serial else solve_dag_budget_dp(problem, target, cfg)
         return dp if dp is not None else structural_fallback_plan(problem, target)
     return solve_exhaustive(problem, target)

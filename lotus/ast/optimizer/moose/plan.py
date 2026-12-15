@@ -1,10 +1,10 @@
-"""Turns a LazyFrame's nodes into stages the solver can order, and says which orders are legal.
+"""Turns a LazyFrame's nodes into operators the solver can order, and says which orders are legal.
 
 Two operators may swap unless one reads a column the other writes or removes, or one is a
 whole-table operator (its result depends on which rows are present) and the other changes the
 row set.
 
-A pipeline with joins is a tree of chains: the main LazyFrame and the right input of each join.
+A pipeline with joins is a tree of logical plans: the main LazyFrame and the right input of each join.
 The operators of all of them are ordered together. An operator may run on either side of a join
 as long as the tables whose columns it reads are joined by then.
 """
@@ -42,7 +42,7 @@ from lotus.ast.nodes import (
 
 
 class Kind(Enum):
-    FILTER = "filter"  # sem_filter: the only operator with thresholds to tune
+    FILTER = "filter"  # sem_filter: the only operator with thresholds to choose
     ROW_LOCAL = "row_local"  # treats each row on its own and keeps every row
     PANDAS_FILTER = "pandas_filter"  # exact, free selection whose function is not inspected
     SORT = "sort"  # changes row order only
@@ -103,7 +103,7 @@ class ColumnOrderNode(BaseNode):
 
 
 @dataclass
-class Stage:
+class Operator:
     """One node of the pipeline, with what the optimizer needs to know about it."""
 
     index: int
@@ -112,17 +112,17 @@ class Stage:
     reads: frozenset[str] = frozenset()
     reads_all: bool = False
     out_rows: int | None = None
-    # Filled in by profiling: the columns the node adds or changes, and those it drops.
+    # Filled in by calibration: the columns the node adds or changes, and those it drops.
     writes: set[str] = field(default_factory=set)
     removes: set[str] = field(default_factory=set)
     #: A join's other input. ``None`` for a sem_sim_join, whose right input is used as written.
-    right: "Chain | None" = None
+    right: "LogicalPlan | None" = None
     #: The key columns of a merge.
     left_keys: tuple[str, ...] = ()
     right_keys: tuple[str, ...] = ()
-    # Filled in by ``build_block``.
-    #: Position in the block of the first operator of this stage's chain: the operators from
-    #: there up to this one were written before it.
+    # Filled in by ``build_query_block``.
+    #: Position in the query block of the first operator of this operator's logical plan: the
+    #: operators from there up to this one were written before it.
     scope: int = 0
     #: Tables whose rows the operator needs. For a join, ``left_tables`` and ``right_tables``.
     tables: frozenset[int] = frozenset()
@@ -141,7 +141,7 @@ class Stage:
 
     @property
     def runs_on_sample(self) -> bool:
-        """Profiling executes the node on the sample to learn its columns, cost or keep rate."""
+        """Calibration executes the node on the sample to learn its columns, cost or selectivity."""
         if self.kind in (Kind.PANDAS_FILTER, Kind.OPAQUE, Kind.JOIN, Kind.EXPAND):
             return True
         # Index nodes write to the user's index directory, so they are never run on the sample.
@@ -160,7 +160,7 @@ def _key_list(value: Any) -> tuple[str, ...]:
     return tuple(keys) if isinstance(keys, (list, tuple)) and all(isinstance(k, str) for k in keys) else ()
 
 
-def _merge_stage(index: int, node: PandasOpNode) -> Stage | None:
+def _merge_operator(index: int, node: PandasOpNode) -> Operator | None:
     """An inner ``merge`` on named columns is a join that needs no model."""
     kwargs = node.kwargs or {}
     refs = {**(node.lf_args or {}), **(node.lf_kwargs or {})}
@@ -170,48 +170,48 @@ def _merge_stage(index: int, node: PandasOpNode) -> Stage | None:
     left_keys = _key_list(kwargs.get("on", kwargs.get("left_on")))
     right_keys = _key_list(kwargs.get("on", kwargs.get("right_on")))
     options = set(kwargs) - {"right", "on", "left_on", "right_on", "how", "suffixes"}
-    chain = _right_chain(right)
+    plan = _right_plan(right)
     if len(node.args) > 1 or len(refs) > 1 or options or kwargs.get("how", "inner") != "inner":
         return None
-    if chain is None or not left_keys or len(left_keys) != len(right_keys):
+    if plan is None or not left_keys or len(left_keys) != len(right_keys):
         return None
     reads = frozenset(left_keys) | frozenset(right_keys)
-    return Stage(index, node, Kind.JOIN, reads=reads, right=chain, left_keys=left_keys, right_keys=right_keys)
+    return Operator(index, node, Kind.JOIN, reads=reads, right=plan, left_keys=left_keys, right_keys=right_keys)
 
 
-def _pandas_stage(index: int, node: PandasOpNode) -> Stage:
+def _pandas_operator(index: int, node: PandasOpNode) -> Operator:
     kwargs = node.kwargs or {}
     if not node.is_attr and node.op_name == "merge":
-        return _merge_stage(index, node) or Stage(index, node, Kind.OPAQUE)
+        return _merge_operator(index, node) or Operator(index, node, Kind.OPAQUE)
     plain = not node.is_attr and not node.lf_args and not node.lf_kwargs
     if plain and node.op_name == "__getitem__" and node.args and isinstance(node.args[0], str):
-        return Stage(index, node, Kind.TERMINAL)  # one column, as a Series
+        return Operator(index, node, Kind.TERMINAL)  # one column, as a Series
     if plain and node.op_name in _COLUMN_OPS:
         column_list = node.op_name != "__getitem__" or (bool(node.args) and isinstance(node.args[0], list))
         named = node.op_name == "__getitem__" or "columns" in kwargs
         if column_list and named:
             # Selecting columns drops every other one, so operators that add columns do not cross it.
-            return Stage(index, node, Kind.ROW_LOCAL, reads_all=node.op_name == "__getitem__")
+            return Operator(index, node, Kind.ROW_LOCAL, reads_all=node.op_name == "__getitem__")
     if plain and node.op_name in _SORT_OPS:
         by = kwargs.get("by", node.args[0] if node.args else [])
-        return Stage(index, node, Kind.SORT, reads=frozenset([by] if isinstance(by, str) else by))
+        return Operator(index, node, Kind.SORT, reads=frozenset([by] if isinstance(by, str) else by))
     if plain and node.op_name in _WHOLE_TABLE_OPS:
         if node.op_name == "drop_duplicates":
-            return Stage(index, node, Kind.WHOLE_TABLE, reads_all=True)
+            return Operator(index, node, Kind.WHOLE_TABLE, reads_all=True)
         n = kwargs.get("n", node.args[0] if node.args else 5)
         cols = kwargs.get("columns", node.args[1] if len(node.args) > 1 else [])
         if isinstance(n, int) and n >= 0:
             reads = frozenset([cols] if isinstance(cols, str) else cols)
-            return Stage(index, node, Kind.WHOLE_TABLE, reads=reads, out_rows=n)
-    return Stage(index, node, Kind.OPAQUE)
+            return Operator(index, node, Kind.WHOLE_TABLE, reads=reads, out_rows=n)
+    return Operator(index, node, Kind.OPAQUE)
 
 
-def classify(index: int, node: BaseNode) -> Stage:
-    """The stage for one node. Anything not recognised is opaque: nothing moves across it."""
+def classify(index: int, node: BaseNode) -> Operator:
+    """The operator for one node. Anything not recognised is opaque: nothing moves across it."""
     if getattr(node, "return_stats", False):
-        return Stage(index, node, Kind.OPAQUE)  # returns a (frame, stats) tuple
+        return Operator(index, node, Kind.OPAQUE)  # returns a (frame, stats) tuple
     if isinstance(node, ColumnOrderNode):
-        return Stage(index, node, Kind.ROW_LOCAL, reads_all=True)
+        return Operator(index, node, Kind.ROW_LOCAL, reads_all=True)
     if isinstance(node, SemFilterNode):
         reads = _instruction_cols(node.user_instruction)
         if node.cascade_args is not None and node.cascade_args.helper_filter_instruction:
@@ -219,68 +219,70 @@ def classify(index: int, node: BaseNode) -> Stage:
         # With return_all the node labels rows instead of dropping them.
         extra = (("explanation", node.return_explanations), ("raw_output", node.return_raw_outputs))
         writes = {name + node.suffix for name, requested in extra if requested}
-        return Stage(index, node, Kind.ROW_LOCAL if node.return_all else Kind.FILTER, reads=reads, writes=writes)
+        return Operator(index, node, Kind.ROW_LOCAL if node.return_all else Kind.FILTER, reads=reads, writes=writes)
     if isinstance(node, SemMapNode):
-        return Stage(index, node, Kind.ROW_LOCAL, reads=_instruction_cols(node.user_instruction))
+        return Operator(index, node, Kind.ROW_LOCAL, reads=_instruction_cols(node.user_instruction))
     if isinstance(node, SemExtractNode):
-        return Stage(index, node, Kind.ROW_LOCAL, reads=frozenset(node.input_cols))
+        return Operator(index, node, Kind.ROW_LOCAL, reads=frozenset(node.input_cols))
     if isinstance(node, LLMAsJudgeNode):
         reads = _instruction_cols(node.judge_instruction) | frozenset(node.extra_cols_to_include or [])
-        return Stage(index, node, Kind.ROW_LOCAL, reads=reads)
+        return Operator(index, node, Kind.ROW_LOCAL, reads=reads)
     if isinstance(node, PairwiseJudgeNode):
         reads = _instruction_cols(node.judge_instruction) | {node.col1, node.col2}
-        return Stage(index, node, Kind.ROW_LOCAL, reads=reads)
+        return Operator(index, node, Kind.ROW_LOCAL, reads=reads)
     if isinstance(node, (SemIndexNode, LoadSemIndexNode)):
-        return Stage(index, node, Kind.ROW_LOCAL, reads=frozenset([node.col_name]), writes={_index_of(node.col_name)})
+        return Operator(
+            index, node, Kind.ROW_LOCAL, reads=frozenset([node.col_name]), writes={_index_of(node.col_name)}
+        )
     if isinstance(node, PandasFilterNode):
-        return Stage(index, node, Kind.PANDAS_FILTER, reads_all=True)
+        return Operator(index, node, Kind.PANDAS_FILTER, reads_all=True)
     if isinstance(node, PandasOpNode):
-        return _pandas_stage(index, node)
+        return _pandas_operator(index, node)
     if isinstance(node, SemTopKNode) and not node.return_explanations and not node.group_by:
-        return Stage(index, node, Kind.WHOLE_TABLE, reads=_instruction_cols(node.user_instruction), out_rows=node.K)
+        return Operator(index, node, Kind.WHOLE_TABLE, reads=_instruction_cols(node.user_instruction), out_rows=node.K)
     if isinstance(node, SemSearchNode) and not node.return_scores:
         k = node.n_rerank if node.n_rerank is not None else node.K
         reads = frozenset([node.col_name, _index_of(node.col_name)])
-        return Stage(index, node, Kind.WHOLE_TABLE, reads=reads, out_rows=k)
+        return Operator(index, node, Kind.WHOLE_TABLE, reads=reads, out_rows=k)
     if isinstance(node, SemDedupNode):
-        return Stage(index, node, Kind.WHOLE_TABLE, reads=frozenset([node.col_name, _index_of(node.col_name)]))
+        return Operator(index, node, Kind.WHOLE_TABLE, reads=frozenset([node.col_name, _index_of(node.col_name)]))
     if isinstance(node, SemAggNode):
-        return Stage(index, node, Kind.TERMINAL)
+        return Operator(index, node, Kind.TERMINAL)
     if isinstance(node, SemJoinNode) and node.how == "inner":
-        chain = _right_chain(node.right_df if node.right_df is not None else node.right_lf or node.right_source_node)
-        if chain is not None:
+        plan = _right_plan(node.right_df if node.right_df is not None else node.right_lf or node.right_source_node)
+        if plan is not None:
             writes = {f"explanation{node.suffix}"} if node.return_explanations else set()
             reads = frozenset(real_column(col) for col in _instruction_cols(node.join_instruction))
-            return Stage(index, node, Kind.JOIN, reads=reads, writes=writes, right=chain)
+            return Operator(index, node, Kind.JOIN, reads=reads, writes=writes, right=plan)
     if isinstance(node, SemSimJoinNode):
-        return Stage(index, node, Kind.EXPAND, reads=frozenset([node.left_on, _index_of(node.left_on)]))
-    return Stage(index, node, Kind.OPAQUE)
+        return Operator(index, node, Kind.EXPAND, reads=frozenset([node.left_on, _index_of(node.left_on)]))
+    return Operator(index, node, Kind.OPAQUE)
 
 
 # ------------------------------------------------------------------
-# Chains
+# Logical plans
 # ------------------------------------------------------------------
 
 
 @dataclass
-class Chain:
+class LogicalPlan:
     """One LazyFrame: where its rows come from and its operators, in the order written."""
 
     #: A source table, or ``None`` when the rows come from ``frame`` or ``union``.
     source: SourceNode | None = None
     #: A join's right input given as a DataFrame.
     frame: pd.DataFrame | None = None
-    #: A concatenation of the chains in ``branches``.
+    #: A concatenation of the logical plans in ``branches``.
     union: ApplyFnNode | None = None
-    branches: list["Chain"] = field(default_factory=list)
-    stages: list[Stage] = field(default_factory=list)
+    branches: list["LogicalPlan"] = field(default_factory=list)
+    ops: list[Operator] = field(default_factory=list)
 
     @property
     def drop_duplicates(self) -> bool:
         return self.union is not None and self.union.fn is concat_unique
 
     def start(self, branches: list[Any] | None = None) -> BaseNode:
-        """The node a LazyFrame over this chain begins with, given its rebuilt union branches."""
+        """The node a LazyFrame over this plan begins with, given its rebuilt union branches."""
         if self.source is not None:
             return self.source
         if self.union is not None:
@@ -302,32 +304,32 @@ def _union_branches(node: BaseNode) -> list[Any] | None:
     return list(branches) if all(isinstance(branch, LazyFrame) for branch in branches) else None
 
 
-def chain_of(nodes: list[BaseNode]) -> Chain | None:
-    """The chain for a LazyFrame's nodes. ``None`` if it does not start from a table or a union."""
+def logical_plan_of(nodes: list[BaseNode]) -> LogicalPlan | None:
+    """The logical plan of a LazyFrame's nodes. ``None`` if it does not start from a table or a union."""
     if not nodes:
         return None
     first = nodes[0]
-    stages = [classify(index, node) for index, node in enumerate(nodes[1:])]
+    ops = [classify(index, node) for index, node in enumerate(nodes[1:])]
     if isinstance(first, SourceNode):
-        return Chain(source=first, stages=stages)
+        return LogicalPlan(source=first, ops=ops)
     branches = _union_branches(first)
     if branches is None:
         return None
-    chains = [chain_of(branch._nodes) for branch in branches]
-    if any(chain is None for chain in chains):
+    plans = [logical_plan_of(branch._nodes) for branch in branches]
+    if any(plan is None for plan in plans):
         return None
     assert isinstance(first, ApplyFnNode)
-    return Chain(union=first, branches=[chain for chain in chains if chain is not None], stages=stages)
+    return LogicalPlan(union=first, branches=[plan for plan in plans if plan is not None], ops=ops)
 
 
-def _right_chain(right: Any) -> Chain | None:
+def _right_plan(right: Any) -> LogicalPlan | None:
     from lotus.ast.lazyframe import LazyFrame
 
     if isinstance(right, pd.DataFrame):
-        return Chain(frame=right)
+        return LogicalPlan(frame=right)
     if isinstance(right, SourceNode):
-        return Chain(source=right)
-    return chain_of(right._nodes) if isinstance(right, LazyFrame) else None
+        return LogicalPlan(source=right)
+    return logical_plan_of(right._nodes) if isinstance(right, LazyFrame) else None
 
 
 def join_columns(instruction: str, left_cols: Iterable[str], right_cols: Iterable[str]) -> tuple[str, str]:
@@ -352,7 +354,7 @@ def real_column(label: str) -> str:
     return label.split(":left")[0].split(":right")[0]
 
 
-def must_precede(first: Stage, second: Stage) -> bool:
+def must_precede(first: Operator, second: Operator) -> bool:
     """Whether ``first``, written before ``second``, has to stay before it."""
     fixed = (Kind.OPAQUE, Kind.TERMINAL)
     if first.kind in fixed or second.kind in fixed or first.rigid or second.rigid:
@@ -370,47 +372,44 @@ def must_precede(first: Stage, second: Stage) -> bool:
     return bool((first.reads_all and second_out) or (second.reads_all and first_out))
 
 
-def dependencies(stages: list[Stage], reorder: bool = True) -> list[set[int]]:
-    """For each stage, the positions of the earlier stages that must run before it.
+def dependencies(ops: list[Operator], reorder: bool = True) -> list[set[int]]:
+    """For each operator, the positions of the earlier operators that must run before it.
 
-    Only the stages written before a stage can constrain it: those of its own chain and of the
-    right inputs joined into it. With ``reorder`` off they all do.
+    Only the operators written before an operator can constrain it: those of its own logical plan
+    and of the right inputs joined into it. With ``reorder`` off they all do.
     """
-    return [
-        {i for i in range(stage.scope, j) if not reorder or must_precede(stages[i], stage)}
-        for j, stage in enumerate(stages)
-    ]
+    return [{i for i in range(op.scope, j) if not reorder or must_precede(ops[i], op)} for j, op in enumerate(ops)]
 
 
 # ------------------------------------------------------------------
-# Blocks
+# Query blocks
 # ------------------------------------------------------------------
 
 
 @dataclass
-class Table:
-    """Rows a block starts from: a source, a join's right DataFrame, or a union of other blocks."""
+class BaseTable:
+    """Rows a query block starts from: a source, a join's right DataFrame, or a union of other blocks."""
 
-    chain: Chain
+    plan: LogicalPlan
     #: Rows at execution.
-    size: float
-    #: The blocks of a union's branches.
-    branches: list["Block"] = field(default_factory=list)
+    cardinality: float
+    #: The query blocks of a union's branches.
+    branches: list["QueryBlock"] = field(default_factory=list)
 
 
 @dataclass
-class Block:
-    """The operators that are ordered together: a chain's and those of its joins' right inputs.
+class QueryBlock:
+    """The operators that are ordered together: a logical plan's and those of its joins' right inputs.
 
     ``ops`` lists a right input's operators before the join that reads it, so the operators
-    written before ``ops[i]`` are ``ops[ops[i].scope:i]``. ``results`` holds what profiling
-    measured for each. ``tail`` are the main chain's operators that stay as written.
+    written before ``ops[i]`` are ``ops[ops[i].scope:i]``. ``calibrations`` holds what calibration
+    measured for each. ``tail`` are the main plan's operators that stay as written.
     """
 
-    tables: list[Table] = field(default_factory=list)
-    ops: list[Stage] = field(default_factory=list)
-    results: list[Any] = field(default_factory=list)
-    tail: list[Stage] = field(default_factory=list)
+    tables: list[BaseTable] = field(default_factory=list)
+    ops: list[Operator] = field(default_factory=list)
+    calibrations: list[Any] = field(default_factory=list)
+    tail: list[Operator] = field(default_factory=list)
     #: The columns ``ops`` return as written, in order. Empty if not known.
     columns: list[str] = field(default_factory=list)
 
@@ -419,64 +418,66 @@ def _owners(owner: dict[str, frozenset[int]], cols: Iterable[str]) -> frozenset[
     return frozenset().union(*(owner.get(col, frozenset()) for col in cols))
 
 
-def _add_chain(block: Block, chain: Chain, profile: Any) -> tuple[dict[str, frozenset[int]], frozenset[int]]:
-    """Append a chain's profiled operators to the block.
+def _add_plan(
+    block: QueryBlock, plan: LogicalPlan, calibration: Any
+) -> tuple[dict[str, frozenset[int]], frozenset[int]]:
+    """Append a logical plan's calibrated operators to the block.
 
     Returns the tables each of its columns comes from, and all of its tables.
     """
     table = len(block.tables)
-    branches = [build_block(branch, result) for branch, result in zip(chain.branches, profile.branches)]
-    block.tables.append(Table(chain, float(profile.table_size), branches))
+    branches = [build_query_block(branch, result) for branch, result in zip(plan.branches, calibration.branches)]
+    block.tables.append(BaseTable(plan, float(calibration.table_cardinality), branches))
     scope = len(block.ops)
-    owner = {col: frozenset([table]) for col in profile.columns}
+    owner = {col: frozenset([table]) for col in calibration.columns}
     present = frozenset([table])
-    for stage, result in zip(chain.stages[: profile.tail_start], profile.stages):
-        stage.writes |= set(result.writes)
-        stage.removes |= set(result.removes)
-        if stage.kind == Kind.JOIN:
-            assert stage.right is not None
-            right_owner, right_present = _add_chain(block, stage.right, result.right)
-            left_keys, right_keys = stage.left_keys, stage.right_keys
-            if isinstance(stage.node, SemJoinNode):
-                left, right = join_columns(stage.node.join_instruction, owner, right_owner)
+    for op, result in zip(plan.ops[: calibration.tail_start], calibration.operators):
+        op.writes |= set(result.writes)
+        op.removes |= set(result.removes)
+        if op.kind == Kind.JOIN:
+            assert op.right is not None
+            right_owner, right_present = _add_plan(block, op.right, result.right)
+            left_keys, right_keys = op.left_keys, op.right_keys
+            if isinstance(op.node, SemJoinNode):
+                left, right = join_columns(op.node.join_instruction, owner, right_owner)
                 left_keys, right_keys = (real_column(left),), (real_column(right),)
-            stage.left_tables, stage.right_tables = _owners(owner, left_keys), _owners(right_owner, right_keys)
+            op.left_tables, op.right_tables = _owners(owner, left_keys), _owners(right_owner, right_keys)
             shared = owner.keys() & right_owner.keys()
             # A merge on a column of the same name on both sides keeps one copy of it. Any
             # other column the two sides share is renamed.
-            kept = set() if isinstance(stage.node, SemJoinNode) else set(left_keys) & set(right_keys)
-            stage.rigid = bool(shared - kept)
+            kept = set() if isinstance(op.node, SemJoinNode) else set(left_keys) & set(right_keys)
+            op.rigid = bool(shared - kept)
             owner = {**owner, **right_owner, **{col: owner[col] | right_owner[col] for col in shared}}
             present |= right_present
-            stage.tables = stage.left_tables | stage.right_tables
+            op.tables = op.left_tables | op.right_tables
             created = present
         else:
             # An operator runs where the columns it reads or overwrites are; one that depends on
             # the whole frame runs where it was written.
-            needs = _owners(owner, stage.reads | stage.writes)
-            whole = stage.reads_all or stage.kind in (Kind.SORT, Kind.WHOLE_TABLE, Kind.OPAQUE, Kind.PANDAS_FILTER)
-            stage.tables = created = present if whole or not needs else needs
-        if stage.kind in (Kind.JOIN, Kind.EXPAND):
+            needs = _owners(owner, op.reads | op.writes)
+            whole = op.reads_all or op.kind in (Kind.SORT, Kind.WHOLE_TABLE, Kind.OPAQUE, Kind.PANDAS_FILTER)
+            op.tables = created = present if whole or not needs else needs
+        if op.kind in (Kind.JOIN, Kind.EXPAND):
             # Rows are renumbered, so a semantic index of the input no longer matches them.
-            stage.removes |= {col for col in owner if col.startswith(_INDEX_PREFIX)}
-        for col in stage.removes:
+            op.removes |= {col for col in owner if col.startswith(_INDEX_PREFIX)}
+        for col in op.removes:
             owner.pop(col, None)
-        owner.update({col: created for col in stage.writes})
-        stage.scope = scope
-        block.ops.append(stage)
-        block.results.append(result)
+        owner.update({col: created for col in op.writes})
+        op.scope = scope
+        block.ops.append(op)
+        block.calibrations.append(result)
     return owner, present
 
 
-def build_block(chain: Chain, profile: Any) -> Block:
-    """The block of a profiled chain, with each operator's tables and written-before range set."""
-    block = Block(tail=chain.stages[profile.tail_start :], columns=list(profile.output_columns))
-    _add_chain(block, chain, profile)
+def build_query_block(plan: LogicalPlan, calibration: Any) -> QueryBlock:
+    """The query block of a calibrated logical plan, with each operator's tables and written-before range set."""
+    block = QueryBlock(tail=plan.ops[calibration.tail_start :], columns=list(calibration.output_columns))
+    _add_plan(block, plan, calibration)
     # A join returns its pairs in an order that depends on where the other operators run, so
     # before a head or tail every join stays where it was written.
-    for position, stage in enumerate(block.ops + block.tail):
-        if stage.takes_rows_by_position:
-            before = block.ops[stage.scope : position] if position < len(block.ops) else block.ops
+    for position, op in enumerate(block.ops + block.tail):
+        if op.takes_rows_by_position:
+            before = block.ops[op.scope : position] if position < len(block.ops) else block.ops
             for earlier in before:
                 earlier.rigid = earlier.rigid or earlier.kind == Kind.JOIN
     return block

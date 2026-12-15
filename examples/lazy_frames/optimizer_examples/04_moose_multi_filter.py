@@ -1,6 +1,6 @@
 """Optimizer example: MOOSE picks the operator order and a cascade for every filter.
 
-The pipeline has two semantic filters and a map. MooseOptimizer profiles them on a sample, then
+The pipeline has two semantic filters and a map. MooseOptimizer calibrates them on a sample, then
 chooses the cheapest plan whose result has at least 90% precision and 90% recall relative to
 running everything with the main LM.
 

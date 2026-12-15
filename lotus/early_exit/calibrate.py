@@ -27,7 +27,7 @@ class ExitLayer:
     #: False for a row the scoring head trained on; such a row must not certify a threshold.
     held_out: list[bool]
     #: Seconds per row to reach the layer, and per continued row to finish the forward.
-    seconds: float
+    prefix_seconds: float
     continuation_seconds: float
 
 
@@ -88,7 +88,7 @@ def calibrate_early_exit(
                 val_auc=head["val_auc"],
                 scores=head["scores"],
                 held_out=head["held_out"],
-                seconds=seconds,
+                prefix_seconds=seconds,
                 continuation_seconds=continuation["a"] / batch_size + continuation["b"] * (depth - head["layer"]),
             )
         )

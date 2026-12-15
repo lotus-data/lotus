@@ -94,8 +94,8 @@ def early_exit_filter(
             best_cost = calibration.oracle_seconds
             for candidate in calibration.layers:
                 thresholds = _learn_thresholds(candidate.scores, labels, candidate.held_out, per_layer)
-                unsure = float(np.mean([thresholds[1] < score < thresholds[0] for score in candidate.scores]))
-                cost = candidate.seconds + unsure * candidate.continuation_seconds
+                uncertain = float(np.mean([thresholds[1] < score < thresholds[0] for score in candidate.scores]))
+                cost = candidate.prefix_seconds + uncertain * candidate.continuation_seconds
                 if cost < best_cost:
                     best_cost, layer, head_path, (pos, neg) = cost, candidate.layer, candidate.head_path, thresholds
             if layer is None:

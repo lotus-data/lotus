@@ -222,7 +222,7 @@ def test_moose_optimizer(setup_models):
 
     report = optimizer.report
     assert report.precision >= 0.8 and report.recall >= 0.8
-    assert report.expected_cost <= report.oracle_cost
+    assert report.execution_cost <= report.oracle_plan_cost
 
     kept = set(optimized.execute(df)["Review"])
     assert len(kept & expected) / len(kept) >= 0.8 and len(kept & expected) / len(expected) >= 0.8

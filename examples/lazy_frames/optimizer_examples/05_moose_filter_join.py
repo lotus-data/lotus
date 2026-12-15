@@ -1,4 +1,4 @@
-"""Optimizer example: MOOSE moves filters across a semantic join and tunes the join.
+"""Optimizer example: MOOSE moves filters across a semantic join and picks a cascade for the join.
 
 The pipeline joins support tickets with the teams that could handle them, then filters on each
 side. MooseOptimizer runs each filter on its own table before the join, and lets the join accept

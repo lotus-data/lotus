@@ -1,4 +1,4 @@
-"""The cost of one call to an operator: measured while profiling, or declared by the user."""
+"""The cost of one call to an operator: measured during calibration, or declared by the user."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from lotus.ast.nodes import BaseNode
 
 T = TypeVar("T")
 
-#: ``"seconds"`` or ``"dollars"`` are measured while profiling. A mapping declares the cost of one
+#: ``"seconds"`` or ``"dollars"`` are measured during calibration. A mapping declares the cost of one
 #: call to each model (``"lm"``, ``"helper_lm"``, ``"rm"``); a function declares it per operator.
 CostMetric = Union[str, Mapping[str, float], Callable[[BaseNode, str], float]]
 

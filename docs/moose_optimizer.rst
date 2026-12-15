@@ -1,8 +1,8 @@
 Multi-Operator Optimization with MOOSE
 ======================================
 
-``MooseOptimizer`` tunes a whole LazyFrame pipeline for one accuracy target.
-It profiles every operator on a sample, then chooses
+``MooseOptimizer`` optimizes a whole LazyFrame pipeline for one accuracy target.
+It calibrates every operator on a sample, then chooses
 
 - the order of the operators, including on which side of a join each one runs,
 - for each ``sem_filter``, whether to use a cascade and with which proxy (the
@@ -12,10 +12,10 @@ It profiles every operator on a sample, then chooses
 - the two cascade thresholds of each such filter and join,
 
 so that the pipeline is as cheap as possible while its result keeps a
-precision and a recall target relative to running every operator with the
-main LM.
+precision and a recall target relative to the oracle plan: the pipeline as
+written, with every operator run by the main LM.
 
-A cascade tuned one operator at a time has to give each operator the full
+A cascade learned one operator at a time has to give each operator the full
 target, and the errors of several operators multiply. MOOSE splits one target
 over the operators, spending accuracy where it saves the most cost.
 
@@ -55,15 +55,16 @@ the optimizer draw the sample.
 What the Guarantee Says
 -----------------------
 
-Let the reference result be what the pipeline returns when the main LM
-answers every row. With probability at least ``1 - failure_probability``, at
-least ``precision_target`` of the rows the optimized pipeline returns are in
-the reference result; and, separately with the same probability, it returns at
-least ``recall_target`` of the reference result.
+Let the reference result be what the oracle plan returns. With probability at
+least ``1 - failure_probability``, at least ``precision_target`` of the rows
+the optimized pipeline returns are in the reference result; and, separately
+with the same probability, it returns at least ``recall_target`` of the
+reference result.
 
 - Thresholds are certified with Clopper-Pearson bounds on the sample, corrected
   for the number of thresholds and proxies tried.
-- ``failure_probability`` is split evenly over the tuned operators.
+- ``failure_probability`` is split evenly over the operators that get a
+  cascade.
 - The bounds of consecutive operators multiply, and so do the bounds of the two
   inputs of a join. This assumes that an operator run with the main LM does not
   amplify the errors of its input.
@@ -87,7 +88,7 @@ Parameters
      - Targets for the whole pipeline
    * - ``failure_probability``
      - ``0.2``
-     - Per target, split evenly over the tuned operators
+     - Per target, split evenly over the operators that get a cascade
    * - ``cost_metric``
      - ``"seconds"``
      - What to minimise, see below
@@ -99,8 +100,8 @@ Parameters
      - Proxy kinds to consider; by default every kind the settings provide
    * - ``sample_ratio``, ``sample_seed``
      - ``None``, ``42``
-     - Profile on a uniform subsample of ``train_data``
-   * - ``table_sizes``
+     - Calibrate on a uniform subsample of ``train_data``
+   * - ``table_cardinalities``
      - ``None``
      - Rows at execution, if different from ``train_data``: a number, or one
        per table, keyed like ``train_data``
@@ -110,10 +111,11 @@ Parameters
        least 200 pairs)
    * - ``assume_whole_table_preserves_accuracy``
      - ``False``
-     - Tune filters and joins that run before a top-K, ``head`` or dedup
-   * - ``profile_path``
+     - Choose cascades for filters and joins that run before a top-K, ``head``
+       or dedup
+   * - ``calibration_path``
      - ``None``
-     - Save the profile, or reuse a saved one
+     - Save the calibration, or reuse a saved one
    * - ``max_threshold_levels``, ``budget_buckets``, ``max_states``
      - ``64``, ``192``, ``2_000_000``
      - Solver settings
@@ -123,7 +125,7 @@ Cost
 
 ``cost_metric`` says what one call of an operator costs.
 
-- ``"seconds"``: wall time, measured while profiling.
+- ``"seconds"``: wall time, measured during calibration.
 - ``"dollars"``: the price of the tokens used. Raises for a model without a
   price, such as a locally served one.
 - A mapping such as ``{"lm": 1.0, "helper_lm": 0.1, "rm": 0.001}``: the cost of
@@ -145,7 +147,7 @@ same plan.
 Which Operators Move
 --------------------
 
-Only ``sem_filter`` and ``sem_join`` have thresholds to tune. Other operators
+Only ``sem_filter`` and ``sem_join`` have thresholds to choose. Other operators
 run as written; the optimizer only decides where they go.
 
 - Two operators keep their order when one reads a column the other writes or
@@ -164,8 +166,8 @@ run as written; the optimizer only decides where they go.
 
 Filters and joins that run before a top-K, ``head`` or dedup stay on the main
 LM by default: if the input of a top-K misses some rows, the missing rows may
-be exactly the top K. ``assume_whole_table_preserves_accuracy=True`` tunes them
-anyway. Those that run before an operator the optimizer knows nothing about
+be exactly the top K. ``assume_whole_table_preserves_accuracy=True`` gives them
+cascades anyway. Those that run before an operator the optimizer knows nothing about
 always stay on the main LM.
 
 Joins
@@ -194,7 +196,7 @@ another LazyFrame with operators and joins of its own.
   operator on a table most of whose rows the join would drop.
 - The order of several joins is chosen the same way. An operator that reads
   columns of two tables waits for the join between them.
-- ``sem_join`` is tuned like a filter, on a uniform sample of the pairs of its
+- ``sem_join`` is calibrated like a filter, on a uniform sample of the pairs of its
   two inputs' samples. Its proxy is the similarity of the two columns'
   embeddings, so it needs ``rm`` and ``vs`` in the settings. Pairs the proxy
   is sure of are accepted or rejected; the main LM sees the rest. Matches are
@@ -230,7 +232,7 @@ A right input given as a DataFrame is its own calibration data.
 Unions
 ------
 
-``LazyFrame.concat`` of several pipelines is tuned branch by branch, and the
+``LazyFrame.concat`` of several pipelines is optimized branch by branch, and the
 operators after it as usual.
 
 .. code-block:: python
@@ -258,7 +260,7 @@ Early Exit
 
 With an ``EarlyExitLM`` as ``lm`` and an ``EarlyExitProxy`` as ``helper_lm``
 (see :doc:`early_exit`), the proxy of each filter and join is an early exit
-from the main model:
+from the main LM:
 
 .. code-block:: python
 
@@ -270,7 +272,7 @@ from the main model:
     optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9)
     optimized = pipeline.optimize([optimizer], train_data=sample_df)
 
-- Profiling runs one full forward per sample row and filter, and per sampled
+- Calibration runs one full forward per sample row and filter, and per sampled
   pair and join. It gives the model's answer and trains one exit head per
   candidate layer.
 - Every candidate layer is a separate proxy in the search, so each filter and
@@ -285,7 +287,7 @@ from the main model:
   every pair, or the embeddings, with the full model on the pairs they leave
   open. Embeddings cost per row and an exit per pair; the search takes the
   cheaper of the two for the join's place in the plan.
-- With ``cost_metric="seconds"`` a point costs the time to reach its layer,
+- With ``cost_metric="seconds"`` an exit costs the time to reach its layer,
   plus the time to finish the model for the share of rows that continue. With a
   declared cost ``c`` per call, a row that stops after ``L`` of ``N`` layers
   costs ``c * L / N`` and a row that continues costs ``c``.
@@ -297,44 +299,46 @@ The Report
 ----------
 
 ``optimizer.report`` describes the chosen plan: the operators in execution
-order and, for each, its cost per input row, the share of rows it keeps, and
-for a cascade the proxy, the thresholds and the certified bounds. For a join
-the cost and the share kept are per pair of input rows. The report also gives
-the expected cost of the plan next to that of the written plan on the main LM,
-both divided by the rows of the table the pipeline starts from.
+order and, for each, its cost per input row, its selectivity (the share of
+input rows it keeps), and for a cascade the proxy, the thresholds and the
+certified bounds. For a join the cost and the selectivity are per pair of input
+rows. The report also gives the execution cost of the plan
+(``report.execution_cost``) next to that of the oracle plan
+(``report.oracle_plan_cost``), both divided by the rows of the table the
+pipeline starts from.
 
 .. code-block:: text
 
     MOOSE plan (exhaustive): certified precision 0.914, recall 0.921, each with failure probability 0.2
-    expected cost per row 0.52 (oracle plan as written: 3)
-    1. sem_filter('The {ticket} concerns billing or payments')  cost=0.19 keep=0.4  proxy=helper_lm reject<=0.12 accept>=0.93 precision>=0.957 recall>=0.962
-    2. sem_filter('The {ticket} reports a defect, not a feature reque...')  cost=0.22 keep=0.66  proxy=helper_lm reject<=0.08 accept>=0.9 precision>=0.955 recall>=0.957
-    3. sem_map('Summarize the {ticket} in at most five words')  cost=1 keep=1.000
+    execution cost per row 0.52 (oracle plan: 3)
+    1. sem_filter('The {ticket} concerns billing or payments')  cost=0.19 selectivity=0.400  proxy=helper_lm reject<=0.12 accept>=0.93 precision>=0.957 recall>=0.962
+    2. sem_filter('The {ticket} reports a defect, not a feature reque...')  cost=0.22 selectivity=0.660  proxy=helper_lm reject<=0.08 accept>=0.9 precision>=0.955 recall>=0.957
+    3. sem_map('Summarize the {ticket} in at most five words')  cost=1 selectivity=1.000
 
 Trying Several Targets
 ----------------------
 
-Profiling is the only step that calls a model. Save the profile to tune the
-same pipeline for another target without further calls:
+Calibration is the only step that calls a model. Save it to solve the same
+pipeline for another target without further calls:
 
 .. code-block:: python
 
-    strict = MooseOptimizer(0.95, 0.95, profile_path="tickets_profile.json")
+    strict = MooseOptimizer(0.95, 0.95, calibration_path="tickets_calibration.json")
     plan_a = pipeline.optimize([strict], train_data=sample_df)
 
-    loose = MooseOptimizer(0.8, 0.8, profile_path="tickets_profile.json")
+    loose = MooseOptimizer(0.8, 0.8, calibration_path="tickets_calibration.json")
     plan_b = pipeline.optimize([loose])
 
 How Thresholds Are Applied
 --------------------------
 
-A tuned filter gets ``cascade_args`` with ``calibrate_proxy_scores=False``, so
+A filter with a cascade gets ``cascade_args`` with ``calibrate_proxy_scores=False``, so
 the helper's raw probability is compared with the thresholds: a row is
 accepted at ``score >= filter_pos_cascade_threshold``, rejected at
 ``score <= filter_neg_cascade_threshold`` and sent to the main LM otherwise.
 The default quantile calibration ranks scores within a batch, which would make
 thresholds learned on the sample meaningless on another table.
 
-A tuned join gets ``cascade_args`` with ``join_cascade_strategy="search_filter"``
+A join with a cascade gets ``cascade_args`` with ``join_cascade_strategy="search_filter"``
 and the two join thresholds, applied to the embedding similarity of each pair
 in the same way.

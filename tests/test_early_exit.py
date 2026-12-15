@@ -395,29 +395,29 @@ def test_moose_picks_exit_layers_and_the_plan_executes(served):
 
     # A declared cost: a row that stops after L of the 4 layers costs L / 4 of a call.
     optimizer = MooseOptimizer(precision_target=0.6, recall_target=0.6, cost_metric={"lm": 1.0})
-    tuned = lf.optimize([optimizer], train_data=df)
+    optimized = lf.optimize([optimizer], train_data=df)
 
-    cascades = [node.cascade_args for node in tuned._nodes[1:]]
+    cascades = [node.cascade_args for node in optimized._nodes[1:]]
     assert all(args.proxy_model == ProxyModel.EARLY_EXIT for args in cascades)
     assert any(args.early_exit_layer in (2, 3) and Path(args.early_exit_head).exists() for args in cascades)
-    assert optimizer.report.expected_cost < optimizer.report.oracle_cost
+    assert optimizer.report.execution_cost < optimizer.report.oracle_plan_cost
 
     # The reference is the same plan with every row decided by the full model.
-    result = tuned.execute(df)
+    result = optimized.execute(df)
     never = {"early_exit_layer": None, "early_exit_head": None}
     never.update(filter_pos_cascade_threshold=math.inf, filter_neg_cascade_threshold=-math.inf)
-    reference = tuned.copy()
+    reference = optimized.copy()
     reference._nodes[1:] = [
         node.model_copy(update={"cascade_args": node.cascade_args.model_copy(update=never)})
-        for node in tuned._nodes[1:]
+        for node in optimized._nodes[1:]
     ]
     reference = reference.execute(df)
     correct = len(result.index.intersection(reference.index))
     assert correct / len(result) >= 0.6 and correct / len(reference) >= 0.6
 
 
-def test_early_exit_decides_join_pairs_and_moose_tunes_the_join(served, monkeypatch):
-    import lotus.ast.optimizer.moose.profile as profile
+def test_early_exit_decides_join_pairs_and_moose_cascades_the_join(served, monkeypatch):
+    import lotus.ast.optimizer.moose.calibration as calibration
     import lotus.early_exit.filter as early_exit_filter
     import lotus.sem_ops.sem_join as sem_join
     from lotus.ast import LazyFrame
@@ -427,7 +427,7 @@ def test_early_exit_decides_join_pairs_and_moose_tunes_the_join(served, monkeypa
     # the prompt, so the "Answer:" prefix is left out, and the answers are two of its own tokens
     # that it picks about equally often.
     monkeypatch.setattr(sem_join, "JOIN_ANSWER_TOKENS", ("1", "0"))
-    for module in (early_exit_filter, profile):
+    for module in (early_exit_filter, calibration):
         monkeypatch.setattr(module, "with_answer_prefix", lambda messages, system_prompt: list(messages))
 
     words = ["alpha", "beta", "gamma", "delta", "kappa", "omega", "sigma"]
@@ -456,14 +456,14 @@ def test_early_exit_decides_join_pairs_and_moose_tunes_the_join(served, monkeypa
     # Lazy: the optimizer picks the exit layer for the join.
     lf = LazyFrame().sem_join(right, "{text} is about {name}")
     optimizer = MooseOptimizer(precision_target=0.6, recall_target=0.6, cost_metric={"lm": 1.0})
-    tuned = lf.optimize([optimizer], train_data=left)
-    join = tuned._nodes[-1]
+    optimized = lf.optimize([optimizer], train_data=left)
+    join = optimized._nodes[-1]
     assert join.cascade_args.early_exit_layer in (2, 3) and Path(join.cascade_args.early_exit_head).exists()
-    assert optimizer.report.expected_cost < optimizer.report.oracle_cost
+    assert optimizer.report.execution_cost < optimizer.report.oracle_plan_cost
 
-    reference = tuned.copy()
+    reference = optimized.copy()
     reference._nodes[-1] = join.model_copy(update={"cascade_args": join.cascade_args.model_copy(update=never)})
-    assert min(agreement(tuned.execute(left), reference.execute(left))) >= 0.6
+    assert min(agreement(optimized.execute(left), reference.execute(left))) >= 0.6
 
 
 @pytest.mark.skipif(
