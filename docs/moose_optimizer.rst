@@ -115,7 +115,7 @@ Parameters
      - ``None``
      - Save the profile, or reuse a saved one
    * - ``max_threshold_levels``, ``budget_buckets``, ``max_states``
-     - ``64``, ``96``, ``2_000_000``
+     - ``64``, ``192``, ``2_000_000``
      - Solver settings
 
 Cost

@@ -233,7 +233,7 @@ class MooseOptimizer(BaseOptimizer):
         assume_whole_table_preserves_accuracy: bool = False,
         profile_path: str | Path | None = None,
         max_threshold_levels: int = 64,
-        budget_buckets: int = 96,
+        budget_buckets: int = 192,
         max_states: int = 2_000_000,
     ) -> None:
         for name, value in (("precision_target", precision_target), ("recall_target", recall_target)):

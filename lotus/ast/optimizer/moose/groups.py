@@ -117,7 +117,7 @@ def solve_groups(
     menus: Sequence[Sequence[OperatingPoint]],
     side_cost: SideCost,
     target: tuple[float, float],
-    k_buckets: int = 96,
+    k_buckets: int = 192,
     max_states: int = 2_000_000,
 ) -> tuple[float, list[int], list[OperatingPoint]] | None:
     """The cheapest legal order and point per operator whose precision and recall products meet

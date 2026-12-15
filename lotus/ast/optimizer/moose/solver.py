@@ -487,7 +487,7 @@ def _bucket_array(values: np.ndarray, mode: str, budget: float, k_buckets: int) 
 class SolveConfig:
     """Knobs of the discrete solve: bucket resolution and the exhaustive-search cap."""
 
-    k_buckets: int = 96
+    k_buckets: int = 192
     exhaustive_cap: int = 5_000_000
     max_theoretical_states: int = 2_000_000
 
