@@ -84,6 +84,16 @@ class EarlyExitLM(LM):
                 progress.update(len(chunk))
         return responses
 
+    def _update_stats(self, response: ModelResponse, is_cached: bool = False) -> None:
+        """Count the tokens of a response. A model served here has no price, so none is looked up."""
+        if not hasattr(response, "usage"):
+            return
+        self._update_usage_stats(self.stats.virtual_usage, response, 0.0)
+        self._check_usage_limit(self.stats.virtual_usage, self.virtual_usage_limit, "virtual")
+        if not is_cached:
+            self._update_usage_stats(self.stats.physical_usage, response, 0.0)
+            self._check_usage_limit(self.stats.physical_usage, self.physical_usage_limit, "physical")
+
     def _response(self, row: dict[str, Any], max_new_tokens: int) -> ModelResponse:
         """One server row in the shape LiteLLM returns, so stats and log-probabilities work unchanged."""
         tokens = [
