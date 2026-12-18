@@ -223,7 +223,7 @@ def compare_batch_binary_cascade(
         small_tokens += model.count_tokens(match_prompts[-1])
 
     helper_lm = lotus.settings.helper_lm
-    if helper_lm is None:
+    if not isinstance(helper_lm, lotus.models.LM):
         raise ValueError(
             "The helper language model must be an instance of LM. Please configure a valid language model using lotus.settings.configure()"
         )

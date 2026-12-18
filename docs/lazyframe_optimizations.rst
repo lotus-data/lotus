@@ -217,6 +217,21 @@ Use higher ``recall_target`` when missing true positives is costly. Use higher
 ``precision_target`` when false positives are costly. Higher targets usually
 increase main-LM calls.
 
+Multi-Operator Optimization
+---------------------------
+
+``CascadeOptimizer`` learns the thresholds of each operator for its own target. ``MooseOptimizer``
+takes one target for the whole pipeline and jointly picks the operator order
+and the cascade of every filter and join. See :doc:`moose_optimizer`.
+
+.. code-block:: python
+
+    from lotus.ast.optimizer import MooseOptimizer
+
+    optimizer = MooseOptimizer(precision_target=0.9, recall_target=0.9)
+    optimized = pipeline.optimize([optimizer], train_data=sample_df)
+    print(optimizer.report)
+
 Saving Optimized Pipelines
 --------------------------
 

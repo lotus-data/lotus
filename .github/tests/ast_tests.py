@@ -16,6 +16,7 @@ import pytest
 
 import lotus
 from lotus.ast import LazyFrame, PandasFilterNode, SemFilterNode, SourceNode
+from lotus.ast.optimizer import MooseOptimizer
 from lotus.ast.optimizer.predicate_pushdown import PredicatePushdownOptimizer
 from lotus.models import LM
 
@@ -196,3 +197,32 @@ def test_predicate_pushdown_optimization():
     assert isinstance(nodes_after[0], SourceNode)
     assert isinstance(nodes_after[1], PandasFilterNode)
     assert isinstance(nodes_after[2], SemFilterNode)
+
+
+@pytest.mark.skipif(not ENABLE_OPENAI_TESTS, reason="Skipping test because OpenAI tests are not enabled")
+def test_moose_optimizer(setup_models):
+    models = setup_models
+    lotus.settings.configure(lm=models["gpt-4o"], helper_lm=models["gpt-4o-mini"])
+
+    moods = {"I loved": True, "I really enjoyed": True, "I hated": False, "I was disappointed by": False}
+    things = {"the soup": True, "the grilled fish": True, "the dessert": True, "the parking": False, "the music": False}
+    places = ["at the new bistro", "at the airport cafe", "at the hotel", "at the food court"]
+    rows = [
+        (f"{mood} {thing} {place}.", good and food)
+        for mood, good in moods.items()
+        for thing, food in things.items()
+        for place in places
+    ]
+    df = pd.DataFrame({"Review": [text for text, _ in rows]})
+    expected = {text for text, keep in rows if keep}
+
+    lf = LazyFrame().sem_filter("{Review} is a positive sentiment").sem_filter("{Review} is about food or drink")
+    optimizer = MooseOptimizer(precision_target=0.8, recall_target=0.8, failure_probability=0.2)
+    optimized = lf.optimize([optimizer], train_data=df)
+
+    report = optimizer.report
+    assert report.precision >= 0.8 and report.recall >= 0.8
+    assert report.execution_cost <= report.oracle_plan_cost
+
+    kept = set(optimized.execute(df)["Review"])
+    assert len(kept & expected) / len(kept) >= 0.8 and len(kept & expected) / len(expected) >= 0.8

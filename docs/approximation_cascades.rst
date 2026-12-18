@@ -83,6 +83,10 @@ thresholds.
   sampling. Default: ``None``.
 - ``cascade_num_calibration_quantiles``: Number of quantile buckets used to
   calibrate helper-LM probabilities for filter cascades. Default: ``50``.
+- ``calibrate_proxy_scores``: Whether helper-LM probabilities are mapped to
+  quantile buckets of the current batch before thresholds are applied. Set to
+  ``False`` to compare the raw probabilities, which is required when thresholds
+  learned on one sample are reused on other data. Default: ``True``.
 
 Proxy Model Selection
 ~~~~~~~~~~~~~~~~~~~~~
@@ -94,6 +98,8 @@ the main LM.
   This is the default for filter cascades and pairwise-judge cascades.
 - ``ProxyModel.EMBEDDING_MODEL``: Use the configured retrieval model as an
   embedding proxy where supported.
+- ``ProxyModel.EARLY_EXIT``: Use the first layers of the main LM itself, read
+  by a small head, for ``sem_filter``. See :doc:`early_exit`.
 
 Filter Cascade Parameters
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -107,6 +113,10 @@ pairwise judging is implemented through semantic filtering.
   Proxy scores at or above this threshold are accepted without the main LM.
 - ``filter_neg_cascade_threshold``: Optional precomputed negative threshold.
   Proxy scores at or below this threshold are rejected without the main LM.
+
+- ``early_exit_layer``, ``early_exit_head``: For ``ProxyModel.EARLY_EXIT``, the
+  number of layers run before the exit and the path of the trained head. Left
+  unset, both are learned on the sample together with the thresholds.
 
 ``filter_pos_cascade_threshold`` and ``filter_neg_cascade_threshold`` must be
 provided together, and the positive threshold must be greater than or equal to

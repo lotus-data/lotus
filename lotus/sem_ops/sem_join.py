@@ -5,8 +5,9 @@ from tqdm import tqdm
 
 import lotus
 from lotus.cache import operator_cache
+from lotus.early_exit.filter import check_early_exit_settings, early_exit_filter
 from lotus.templates import task_instructions
-from lotus.types import CascadeArgs, ReasoningStrategy, SemanticJoinOutput
+from lotus.types import CascadeArgs, ProxyModel, ReasoningStrategy, SemanticJoinOutput
 from lotus.utils import show_safe_mode
 
 from .cascade_utils import calibrate_sem_sim_join, importance_sampling, learn_cascade_thresholds
@@ -177,6 +178,95 @@ def sem_join(
     )
 
 
+#: The two answers a join predicate is decided between, as in ``sem_filter``.
+JOIN_ANSWER_TOKENS = ("True", "False")
+
+
+def early_exit_pairs(
+    docs: list[dict[str, Any]],
+    user_instruction: str,
+    cascade_args: CascadeArgs,
+    examples_multimodal_data: list[dict[str, Any]] | None = None,
+    examples_answers: list[bool] | None = None,
+    strategy: ReasoningStrategy | None = None,
+) -> tuple[list[bool], dict[str, Any]]:
+    """Decides pairs, each given as one merged document, with an early-exit cascade.
+
+    Returns the decisions and the stats of ``lotus.early_exit.filter.early_exit_filter``.
+    """
+    lm = check_early_exit_settings(strategy).lm
+    prompts = [
+        task_instructions.filter_formatter(
+            lm,
+            doc,
+            user_instruction,
+            examples_multimodal_data,
+            examples_answers,
+            output_tokens=JOIN_ANSWER_TOKENS,
+        )
+        for doc in docs
+    ]
+    return early_exit_filter(prompts, cascade_args, JOIN_ANSWER_TOKENS, None, strategy)
+
+
+def sem_join_early_exit(
+    l1: pd.Series,
+    l2: pd.Series,
+    ids1: list[int],
+    ids2: list[int],
+    col1_label: str,
+    col2_label: str,
+    user_instruction: str,
+    cascade_args: CascadeArgs,
+    examples_multimodal_data: list[dict[str, Any]] | None = None,
+    examples_answers: list[bool] | None = None,
+    strategy: ReasoningStrategy | None = None,
+) -> SemanticJoinOutput:
+    """
+    Joins two series with an early-exit cascade over every pair.
+
+    Each pair runs the first layers of the main LM. A small head on their output accepts or
+    rejects the pairs it is confident about, and the others continue through the rest of the
+    model. See ``lotus.early_exit.filter.early_exit_filter`` for what is learned when
+    ``cascade_args`` leaves the exit layer, the head or the thresholds unset.
+
+    Args:
+        l1 (pd.Series): The first series.
+        l2 (pd.Series): The second series.
+        ids1 (list[int]): The ids for the first series.
+        ids2 (list[int]): The ids for the second series.
+        col1_label (str): The label for the first column.
+        col2_label (str): The label for the second column.
+        user_instruction (str): The user instruction for join.
+        cascade_args (CascadeArgs): The cascade arguments, with ``proxy_model=ProxyModel.EARLY_EXIT``.
+        examples_multimodal_data (list[dict[str, Any]] | None): The examples multimodal data. Defaults to None.
+        examples_answers (list[bool] | None): The answers for examples. Defaults to None.
+        strategy (ReasoningStrategy | None): The reasoning strategy. Chain-of-thought is not supported.
+
+    Returns:
+        SemanticJoinOutput: The join results, the decision for every pair, and the stats of
+            ``early_exit_filter``, whose ``cascade_args`` holds everything learned.
+    """
+    left = task_instructions.df2multimodal_info(l1.to_frame(col1_label), [col1_label])
+    right = task_instructions.df2multimodal_info(l2.to_frame(col2_label), [col2_label])
+    pairs = [(id1, id2) for id1 in ids1 for id2 in ids2]
+    decisions, stats = early_exit_pairs(
+        task_instructions.merge_multimodal_info(left, right),
+        user_instruction,
+        cascade_args,
+        examples_multimodal_data,
+        examples_answers,
+        strategy,
+    )
+    return SemanticJoinOutput(
+        join_results=[(id1, id2, None) for (id1, id2), keep in zip(pairs, decisions) if keep],
+        filter_outputs=decisions,
+        all_raw_outputs=[],
+        all_explanations=[None] * len(pairs),
+        stats=stats,
+    )
+
+
 def sem_join_cascade(
     l1: pd.Series,
     l2: pd.Series,
@@ -278,8 +368,9 @@ def sem_join_cascade(
         bar_format="{l_bar}{bar} {n}/{total} LM calls [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
     )
     # Send low confidence rows to large LM
+    # One entry per left row, in the order of the ids below: two rows may hold the same text.
     left_multimodal_data = task_instructions.df2multimodal_info(
-        helper_low_conf[[col1_label]].drop_duplicates(), [col1_label]
+        helper_low_conf.drop_duplicates(subset="_left_id")[[col1_label]], [col1_label]
     )
 
     all_docs = []
@@ -294,17 +385,26 @@ def sem_join_cascade(
         all_ids1.extend([id1] * len(modified_docs))
         all_ids2.extend(rows_for_l1["_right_id"].tolist())
 
-    output = sem_filter(
-        all_docs,
-        model,
-        user_instruction,
-        examples_multimodal_data=examples_multimodal_data,
-        examples_answers=examples_answers,
-        cot_reasoning=cot_reasoning,
-        default=default,
-        strategy=strategy,
-        show_progress_bar=True,
-    )
+    early_exit_stats: dict[str, Any] | None = None
+    if cascade_args.proxy_model == ProxyModel.EARLY_EXIT:
+        # The pairs the embeddings leave open go through an early-exit cascade.
+        oracle_outputs, early_exit_stats = early_exit_pairs(
+            all_docs, user_instruction, cascade_args, examples_multimodal_data, examples_answers, strategy
+        )
+        oracle_explanations: list[str | None] = [None] * len(all_docs)
+    else:
+        output = sem_filter(
+            all_docs,
+            model,
+            user_instruction,
+            examples_multimodal_data=examples_multimodal_data,
+            examples_answers=examples_answers,
+            cot_reasoning=cot_reasoning,
+            default=default,
+            strategy=strategy,
+            show_progress_bar=True,
+        )
+        oracle_outputs, oracle_explanations = output.outputs, output.explanations
 
     pbar.update(num_large)
     pbar.close()
@@ -312,8 +412,8 @@ def sem_join_cascade(
     join_results.extend(
         [
             (all_ids1[i], all_ids2[i], explanation)
-            for i, (output, explanation) in enumerate(zip(output.outputs, output.explanations))
-            if output
+            for i, (keep, explanation) in enumerate(zip(oracle_outputs, oracle_explanations))
+            if keep
         ]
     )
 
@@ -330,6 +430,8 @@ def sem_join_cascade(
         "total_LM_calls": join_optimization_cost + num_large,
         "cascade_args": cascade_args,
     }
+    if early_exit_stats is not None:
+        stats["early_exit"] = early_exit_stats
 
     return SemanticJoinOutput(
         join_results=join_results,
@@ -361,12 +463,15 @@ def run_sem_sim_join(l1: pd.Series, l2: pd.Series, col1_label: str, col2_label: 
     else:
         lotus.logger.error("l1 must be a pandas Series or DataFrame")
 
-    l2_df = l2.to_frame(name=col2_label)
+    # The index holds one vector per row of l2, in order, so l2 is searched by position and the
+    # ids are mapped back to its labels afterwards. l2 may be a filtered frame.
+    l2_df = l2.reset_index(drop=True).to_frame(name=col2_label)
     l2_df = l2_df.sem_index(col2_label, f"{col2_label}_index")
 
     K = len(l2)
     # Run sem_sim_join as helper on the sampled data
     out = l1_df.sem_sim_join(l2_df, left_on=col1_label, right_on=col2_label, K=K, keep_index=True)
+    out["_right_id"] = l2.index[out["_right_id"].to_numpy(dtype=int)].to_numpy()
 
     # Correct helper scores
     out["_scores"] = calibrate_sem_sim_join(out["_scores"].tolist())
@@ -760,9 +865,26 @@ class SemJoinDataframe:
 
         num_full_join = len(self._obj) * len(other)
 
-        if (
+        # An early-exit cascade decides every pair, or with a join cascade strategy and its
+        # thresholds, the pairs the embeddings leave open.
+        early_exit = cascade_args is not None and cascade_args.proxy_model == ProxyModel.EARLY_EXIT
+        if cascade_args is not None and early_exit and cascade_args.join_cascade_strategy is None:
+            output = sem_join_early_exit(
+                self._obj[real_left_on],
+                other[real_right_on],
+                self._obj.index,
+                other.index,
+                left_on,
+                right_on,
+                join_instruction,
+                cascade_args,
+                examples_multimodal_data=examples_multimodal_data,
+                examples_answers=examples_answers,
+                strategy=strategy,
+            )
+        elif (
             (cascade_args is not None)
-            and (num_full_join >= cascade_args.min_join_cascade_size)
+            and (early_exit or num_full_join >= cascade_args.min_join_cascade_size)
             and (
                 cascade_args.recall_target is not None
                 or cascade_args.precision_target is not None

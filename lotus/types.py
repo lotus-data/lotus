@@ -158,6 +158,8 @@ class SemanticJoinOutput:
 class ProxyModel(Enum):
     HELPER_LM = "helper_lm"
     EMBEDDING_MODEL = "embedding_model"
+    # The first layers of the main LM, read by a small head (see lotus.models.EarlyExitProxy).
+    EARLY_EXIT = "early_exit"
 
 
 class CascadeArgs(BaseModel):
@@ -175,8 +177,15 @@ class CascadeArgs(BaseModel):
     helper_filter_instruction: str | None = None
     cascade_IS_weight: float = 0.9
     cascade_num_calibration_quantiles: int = 50
+    # If False, helper-LM scores are the raw positive probabilities instead of per-batch quantile bins.
+    # Thresholds learned on one sample only transfer to other data on a batch-independent scale.
+    calibrate_proxy_scores: bool = True
     filter_pos_cascade_threshold: float | None = None
     filter_neg_cascade_threshold: float | None = None
+    # Early-exit cascades: the number of layers run before the exit and the path of the trained head.
+    # Left unset, both are learned on a sample together with the thresholds.
+    early_exit_layer: int | None = None
+    early_exit_head: str | None = None
 
     # Join cascade args
     min_join_cascade_size: int = 100

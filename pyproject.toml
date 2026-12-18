@@ -31,6 +31,7 @@ dependencies = [
     "tiktoken>=0.7.0,<1.0.0",
     "tqdm>=4.66.4,<5.0.0",
     "pydantic>=2.11.7,<3.0.0",
+    "scipy>=1.10.0",
 ]
 
 [project.optional-dependencies]
@@ -81,6 +82,9 @@ dev = [
 ]
 gepa = [
     "gepa>=0.1.1"
+]
+early_exit = [
+    "flask>=3.0.0",
 ]
 
 [tool.hatch.metadata]

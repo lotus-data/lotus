@@ -1092,6 +1092,12 @@ class PairwiseJudgeNode(BaseNode):
 # ------------------------------------------------------------------
 
 
+def concat_unique(objs: Any, **kwargs: Any) -> pd.DataFrame:
+    """``pd.concat`` followed by ``drop_duplicates``: the union of the inputs as sets of rows."""
+    out = pd.concat(objs, **kwargs).drop_duplicates()
+    return out.reset_index(drop=True) if kwargs.get("ignore_index") else out
+
+
 class ApplyFnNode(BaseNode):
     """Node for callables that consume resolved LazyFrame outputs.
 

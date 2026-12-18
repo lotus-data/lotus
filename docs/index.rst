@@ -63,6 +63,7 @@ LLM-as-judge evaluation, document extraction, and unstructured data analysis.
 
    lazyframe
    lazyframe_optimizations
+   moose_optimizer
    lazyframe_api
 
 .. toctree::
@@ -104,6 +105,7 @@ LLM-as-judge evaluation, document extraction, and unstructured data analysis.
    :caption: Advanced Usage
 
    approximation_cascades
+   early_exit
    prompt_strategies
    configurations
    reasoning_models

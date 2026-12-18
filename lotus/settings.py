@@ -16,7 +16,7 @@ class Settings:
     # Models
     lm: lotus.models.LM | None = None
     rm: lotus.models.RM | None = None  # supposed to only generate embeddings
-    helper_lm: lotus.models.LM | None = None
+    helper_lm: lotus.models.LM | lotus.models.EarlyExitProxy | None = None
     reranker: lotus.models.Reranker | None = None
     vs: lotus.vector_store.VS | None = None
 
