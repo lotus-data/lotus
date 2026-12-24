@@ -23,7 +23,7 @@ REPORTS = [
 
 def main() -> None:
     # Exact arithmetic in the reduce benefits from a reasoning model.
-    lotus.settings.configure(lm=LM(model="gpt-5", reasoning_effort="low"))
+    lotus.settings.configure(lm=LM(model="gpt-6.2-sol", reasoning_effort="low"))
     corpus = lotus.Corpus.from_documents(REPORTS)
 
     result = corpus.agent(
